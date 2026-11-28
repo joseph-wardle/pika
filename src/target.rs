@@ -30,6 +30,8 @@ pub struct Target {
     depth_bytes: u64,
     depth_view: vk::ImageView,
     pub color_bytes: u64,
+    /// The depth AOV, copied after the prepass.
+    pub depth_copy: Buffer,
 }
 
 impl Target {
@@ -42,6 +44,8 @@ impl Target {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let depth_copy = Buffer::device_local(device, width as u64 * height as u64 * 4, usage)?;
         let mut t = Self {
             device: device.raw.clone(),
             width,
@@ -52,6 +56,7 @@ impl Target {
             depth_bytes: 0,
             depth_view: vk::ImageView::null(),
             color_bytes: formats.first().map_or(0, |f| f.1 as u64),
+            depth_copy,
         };
         let read = formats.iter().map(|&(f, bytes)| (f, Some(bytes)));
         for (format, bytes_per_pixel) in read.chain(unread.iter().map(|&f| (f, None))) {
@@ -103,6 +108,7 @@ impl Target {
             device: self.depth_bytes,
             host: 0,
         };
+        memory += self.depth_copy.memory();
         for a in &self.colors {
             memory.device += a.bytes;
             if let Some(r) = &a.readback {
@@ -463,7 +469,7 @@ impl Drop for Target {
     fn drop(&mut self) {
         let d = &self.device;
         // SAFETY: every handle came from this device or is null, which the destroy calls accept, and
-        // after waiting for idle none is in use. The readback buffers drop with `colors`, after this.
+        // after waiting for idle none is in use. The buffers drop with their fields, after this.
         unsafe {
             let _ = d.device_wait_idle();
             for a in &self.colors {

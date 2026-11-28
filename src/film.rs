@@ -54,7 +54,6 @@ struct Buffers {
     /// Four floats per pixel: the weighted colour of every still sample, summed.
     sum: Buffer,
     frame: Buffer,
-    depth: Buffer,
     motion: Buffer,
     /// The shown images, stored as the colour attachment's pixels. Each frame one is copied back
     /// in and the next frame reads it. A still frame keeps `stopped`'s image and writes the other.
@@ -66,7 +65,7 @@ impl Buffers {
         Push {
             sum: self.sum.address,
             frame: self.frame.address,
-            depth: self.depth.address,
+            depth: target.depth_copy.address,
             motion: self.motion.address,
             history: self.images[read].address,
             image: self.images[write].address,
@@ -244,7 +243,6 @@ impl Film {
         self.buffers = Some(Buffers {
             sum: Buffer::device_local(device, pixels * 16, storage)?,
             frame: Buffer::device_local(device, bytes, copied)?,
-            depth: Buffer::device_local(device, pixels * 4, copied)?,
             motion: Buffer::device_local(device, pixels * 4, copied)?,
             images: [
                 Buffer::device_local(device, bytes, shown)?,
@@ -288,7 +286,6 @@ impl Film {
     /// written, which is also the one a still view stops at.
     fn record_playing(&mut self, cb: vk::CommandBuffer, target: &Target) -> usize {
         let buffers = self.buffers.as_ref().expect("allocated by record");
-        target.copy_out(cb, 1, buffers.depth.raw);
         target.copy_out(cb, raster::MOTION_ATTACHMENT, buffers.motion.raw);
         let sample = self.sample();
         let weights = weights(jitter(sample));
@@ -319,14 +316,7 @@ impl Film {
     pub fn memory(&self) -> Memory {
         let mut memory = Memory::default();
         if let Some(b) = &self.buffers {
-            for buffer in [
-                &b.sum,
-                &b.frame,
-                &b.depth,
-                &b.motion,
-                &b.images[0],
-                &b.images[1],
-            ] {
+            for buffer in [&b.sum, &b.frame, &b.motion, &b.images[0], &b.images[1]] {
                 memory += buffer.memory();
             }
         }

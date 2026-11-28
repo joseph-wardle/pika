@@ -129,8 +129,9 @@ impl Frame<'_> {
     }
 }
 
-/// The colour AOV's place among a frame's three AOVs: colour, depth and normal.
+/// The places of the colour and depth AOVs among a frame's three: colour, depth and normal.
 const COLOR: usize = 0;
+const DEPTH: usize = 1;
 
 /// OpenGL's far plane.
 const FAR: f32 = 1.0;
@@ -438,6 +439,7 @@ impl Renderer {
             (self.raster).draw(cb, formats[COLOR].0, target.area(), geometry, view);
         }
         target.end_rendering(cb);
+        target.copy_out(cb, DEPTH, target.depth_copy.raw);
         self.commands.mark("draw")?;
         laps.lap("draw");
         // This sits between the prepass and shading, which reads the shadows, because pages follow
