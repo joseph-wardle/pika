@@ -1,6 +1,6 @@
 #usda 1.0
 (
-    doc = """A clay ball and a white mirror ball under a dome light turned off the world's axes, its image a sky smooth in direction (bake/fixtures/sky.exr): the clay shows the sky summed over its hemisphere, the mirror the sky along the reflected ray. Frame 2 turns the dome."""
+    doc = """A clay ball and a white mirror ball under a dome light turned off the world's axes, its image a sky smooth in direction (bake/fixtures/sky.exr): the clay shows the sky summed over its hemisphere, the mirror the sky along the reflected ray. The mirror sits twice as far back at twice the size, so it frames as at 6 units but lies over 2 units from the clay, past occlusion's reach. Frame 2 turns the dome."""
     subLayers = [@settings.usda@]
     startTimeCode = 1
     endTimeCode = 2
@@ -53,8 +53,8 @@ def Mesh "mirror_ball" (
 )
 {
     rel material:binding = </mirror>
-    double3 xformOp:translate = (1.4, 0, -6)
-    float3 xformOp:scale = (2.4, 2.4, 2.4)
+    double3 xformOp:translate = (2.8, 0, -12)
+    float3 xformOp:scale = (4.8, 4.8, 4.8)
     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
 }
 

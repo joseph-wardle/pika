@@ -1,6 +1,6 @@
 #usda 1.0
 (
-    doc = """A clay quad facing the camera, one tilted back, and two white metal balls, of roughness 0.3 and 0.75, under a dome light with no image: a constant sky, of which a matte surface shows its albedo's share and a white metal all, whatever its roughness. Frame 2 brightens the dome."""
+    doc = """A clay quad facing the camera, one tilted back, and two white metal balls, of roughness 0.3 and 0.75, under a dome light with no image: a constant sky, of which a matte surface shows its albedo's share and a white metal all, whatever its roughness. The tilted quad and the glossy ball sit two and three times as far back at that scale, so all frame as at 6 units but lie over 2 units apart, past occlusion's reach. Frame 2 brightens the dome."""
     subLayers = [@settings.usda@]
     startTimeCode = 1
     endTimeCode = 2
@@ -30,9 +30,10 @@ def Mesh "tilted"
     int[] faceVertexCounts = [4]
     int[] faceVertexIndices = [0, 1, 2, 3]
     point3f[] points = [(-0.6, -0.6, 0), (0.6, -0.6, 0), (0.6, 0.6, 0), (-0.6, 0.6, 0)]
-    double3 xformOp:translate = (-2.3, -0.8, -6)
+    double3 xformOp:translate = (-4.6, -1.6, -12)
     float3 xformOp:rotateXYZ = (-50, 20, 0)
-    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    float3 xformOp:scale = (2, 2, 2)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:scale"]
 }
 
 class Mesh "_ball"
@@ -77,8 +78,8 @@ def Mesh "glossy_ball" (
 )
 {
     rel material:binding = </glossy>
-    double3 xformOp:translate = (-0.45, 0, -6)
-    float3 xformOp:scale = (2, 2, 2)
+    double3 xformOp:translate = (-1.35, 0, -18)
+    float3 xformOp:scale = (6, 6, 6)
     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
 }
 
