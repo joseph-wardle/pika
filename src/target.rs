@@ -184,7 +184,7 @@ impl Target {
     }
 
     /// Records after `end_rendering`. Copies colour attachment `index` row by row into `buffer`, for
-    /// compute passes to read and write before `resume_rendering` or `copy_in`.
+    /// compute and fragment passes to read and write before `resume_rendering` or `copy_in`.
     pub fn copy_out(&self, cb: vk::CommandBuffer, index: usize, buffer: vk::Buffer) {
         let attachment_image = self.colors[index].image;
         let barrier =
@@ -229,7 +229,9 @@ impl Target {
         let copied = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            )
             .dst_access_mask(
                 vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );

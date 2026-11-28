@@ -33,7 +33,7 @@ uint2 tile(float3 P)
     return view->light_tiles[xy.y * grid.x + xy.x];
 }
 
-float3 mx_environment_irradiance(float3 N)
+float3 dome_irradiance(float3 N)
 {
     Dome dome = view->dome;
     float3 d = float3(dot(dome.axes[0], N), dot(dome.axes[1], N), dot(dome.axes[2], N));
@@ -59,14 +59,14 @@ float3 dome_radiance(float3 N, float3 L, float alpha)
     float roughness = sqrt(alpha);
     float matte = saturate((roughness - REFLECTION_ROUGHEST) / (REFLECTION_MATTE - REFLECTION_ROUGHEST));
     if (matte == 1)
-        return mx_environment_irradiance(N);
+        return dome_irradiance(N);
     float2 uv = folded(float3(dot(dome.axes[0], L), dot(dome.axes[1], L), dot(dome.axes[2], L)));
     float level = pow(saturate(roughness / REFLECTION_ROUGHEST), REFLECTION_SPACING) * (REFLECTION_LEVELS - 1);
     uint l = min(uint(level), REFLECTION_LEVELS - 2);
     float3 a = reflection_square(dome.reflection + 3 * reflection_level(l), int(reflection_side(l)), uv);
     float3 b = reflection_square(dome.reflection + 3 * reflection_level(l + 1), int(reflection_side(l + 1)), uv);
     float3 radiance = dome.radiance * lerp(a, b, level - l);
-    return matte == 0 ? radiance : lerp(radiance, mx_environment_irradiance(N), matte);
+    return matte == 0 ? radiance : lerp(radiance, dome_irradiance(N), matte);
 }
 
 // Lambert's formula over the light's outline as P sees it, up to 8 corners.
@@ -166,13 +166,19 @@ struct Lights
     }
 }
 
+// The plane depth describes. Its derivatives need uniform control flow.
+float3 face_normal(float3 P)
+{
+    float3 g = cross(ddx(P), ddy(P));
+    return dot(g, g) > 0 ? normalize(g) : float3(0);
+}
+
 // Set in lights_at() for its uniform control flow. Changing bake/generate.cpp's call re-bakes.
 static float3 shadow_normal;
 
 Lights lights_at(float3 P, int link)
 {
-    float3 g = cross(ddx(P), ddy(P));
-    shadow_normal = dot(g, g) > 0 ? normalize(g) : float3(0);
+    shadow_normal = face_normal(P);
     uint2 t = tile(P);
     Lights lights;
     lights.P = P;
@@ -407,4 +413,149 @@ float visibility(uint light_index, float3 P)
         end = to_light(s, P + (e - P) * max(l - s->near, 0) / l);
     }
     return soft(s, q, end, nq, w, u.z);
+}
+
+// Scene units within which surfaces on screen block the dome's light.
+static const float REACH = 1.0;
+static const uint SLICES = 2;
+static const uint SLICE_STEPS = 8;
+static const uint SECTORS = 32;
+
+// A screen line through P, which with the eye spans a plane holding V.
+struct Slice
+{
+    // In the plane, perpendicular to V, toward the line's positive steps.
+    float3 axis;
+    // The face normal's angle from V toward axis. Sector i starts i π / SECTORS past its horizon,
+    // so the sectors cover the half of the plane it faces.
+    float normal;
+    uint occluded;
+};
+
+// Set in occlusion_scan(), which bake/generate.cpp calls before the light loop, in uniform
+// control flow.
+static float3 slice_view;
+static Slice slices[SLICES];
+
+float slice_angle(float3 axis, float3 d)
+{
+    return atan2(dot(d, axis), dot(d, slice_view));
+}
+
+// From the face's horizon in the slice toward its normal, wrapped at the normal's antipode, which
+// is below the surface. `up` is the face normal over its length in the slice, so a point on the
+// face reads 0 although snapping to a pixel moves it off the slice.
+float past_horizon(float3 up, float3 horizon, float3 d)
+{
+    return 3.1415927 / 2 - atan2(dot(d, horizon), dot(d, up));
+}
+
+// The sectors whose centres lie between the surface's front, as P sees it, and its back.
+uint sectors(float3 up, float3 horizon, float3 front, float3 back)
+{
+    float a = past_horizon(up, horizon, front);
+    float d = past_horizon(up, horizon, back) - a;
+    d -= 6.2831853 * round(d / 6.2831853);
+    float2 span = saturate(float2(min(a, a + d), max(a, a + d)) / 3.1415927) * SECTORS;
+    uint first = uint(round(span.x));
+    uint width = uint(round(span.y)) - first;
+    return width == SECTORS ? ~0u : ((1u << width) - 1) << first;
+}
+
+void occlusion_scan(float3 P)
+{
+    float3 V = normalize(eye() - P);
+    slice_view = V;
+    float3 n = face_normal(P);
+    n = dot(n, V) < 0 ? -n : n;
+    float4 clip = project(view, float4(P, 1));
+    float2 ndc = clip.xy / clip.w;
+    float2 pixel = (ndc * 0.5 + 0.5) * float2(view->extent);
+    float3 u = pattern(pixel);
+    for (uint i = 0; i < SLICES; i++)
+    {
+        float phi = (i + u.x) * 3.1415927 / SLICES;
+        float2 line = float2(cos(phi), sin(phi));
+        float4 h = transform(view->unproject, float4(ndc + line * 2 / float2(view->extent),
+                                                     clip.z / clip.w, 1));
+        float3 across = h.xyz / h.w - P;
+        Slice s;
+        s.axis = normalize(across - dot(across, V) * V);
+        s.normal = slice_angle(s.axis, n);
+        s.occluded = 0;
+        float3 horizon = sin(s.normal) * V - cos(s.normal) * s.axis;
+        float3 up = n / max(length(float2(dot(n, V), dot(n, s.axis))), 1e-4);
+        float reach = REACH / length(across);
+        for (int side = -1; side <= 1 && reach >= 1; side += 2)
+        {
+            for (uint j = 0; j < SLICE_STEPS; j++)
+            {
+                float t = (j + u.z) / SLICE_STEPS;
+                float2 q = pixel + float(side) * line * (t * t * reach);
+                if (any(q < 0) || any(q >= float2(view->extent)))
+                    break;
+                uint2 x = uint2(q);
+                uint k = x.y * view->extent.x + x.x;
+                if (all(x == uint2(pixel)) || view->depth[k] >= 1)
+                    continue;
+                float3 S = unproject(view, k);
+                float3 front = S - P;
+                if (dot(front, front) > REACH * REACH)
+                    continue;
+                float3 away = view->eye.w == 0 ? -view->eye.xyz : normalize(S - view->eye.xyz);
+                s.occluded |= sectors(up, horizon, front, front + away * (REACH / 2));
+            }
+        }
+        slices[i] = s;
+    }
+}
+
+// An antiderivative of sin θ cos(θ - n).
+float2 lobe_integral(float n, float2 t)
+{
+    return t * sin(n) / 2 - cos(2 * t - n) / 4;
+}
+
+// ∫ |sin θ| cos(θ - n) dθ from x to y, within π / 2 of n. θ is the angle from V, and |sin θ| is
+// the share of directions a slice holds at θ.
+float lobe(float n, float x, float y)
+{
+    if (x >= y)
+        return 0;
+    float2 h = lobe_integral(n, float2(x, y));
+    return h.x + h.y - 2 * lobe_integral(n, float2(clamp(0.0, x, y))).x;
+}
+
+// The share of N's cosine-weighted dome light that occlusion_scan() left open. A direction past
+// the face's horizon counts as open, so a thin translucent surface's back stays lit.
+float unoccluded(float3 N)
+{
+    float occluded = 0;
+    float whole = 0;
+    for (uint i = 0; i < SLICES; i++)
+    {
+        Slice s = slices[i];
+        float2 in_plane = float2(dot(N, slice_view), dot(N, s.axis));
+        float l = length(in_plane);
+        float n = atan2(in_plane.y, in_plane.x);
+        float m = min(abs(n), 3.1415927 - abs(n));
+        whole += l * (cos(m) + m * sin(m));
+        uint bits = s.occluded;
+        while (bits != 0)
+        {
+            uint first = firstbitlow(bits);
+            uint last = min(first + firstbitlow(~(bits >> first)), SECTORS);
+            bits &= last == SECTORS ? 0 : ~0u << last;
+            float horizon = s.normal - 3.1415927 / 2;
+            float x = horizon + first * 3.1415927 / SECTORS;
+            float y = horizon + last * 3.1415927 / SECTORS;
+            occluded += l * lobe(n, max(x, n - 3.1415927 / 2), min(y, n + 3.1415927 / 2));
+        }
+    }
+    return whole > 0 ? 1 - occluded / whole : 1;
+}
+
+float3 mx_environment_irradiance(float3 N)
+{
+    return dome_irradiance(N) * unoccluded(N);
 }
