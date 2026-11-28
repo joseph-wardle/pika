@@ -7,7 +7,7 @@ use crate::dome;
 use crate::geometry::Addresses;
 use crate::gpu::{self, Buffer};
 use crate::light::{Light, Tiles};
-use crate::transform::Camera;
+use crate::transform::{Camera, invert};
 
 /// Must match `View` in `shaders/view.slang`.
 #[repr(C)]
@@ -15,6 +15,7 @@ use crate::transform::Camera;
 struct Constants {
     camera: Camera,
     previous_view_projection: [[f32; 4]; 4],
+    unproject: [[f32; 4]; 4],
     lights: vk::DeviceAddress,
     light_tiles: vk::DeviceAddress,
     tile_lights: vk::DeviceAddress,
@@ -38,6 +39,7 @@ struct Constants {
     visible: vk::DeviceAddress,
     drawn: vk::DeviceAddress,
     shadows: vk::DeviceAddress,
+    depth: vk::DeviceAddress,
     dome: dome::Constants,
 }
 
@@ -100,7 +102,7 @@ impl View {
 
     /// Records outside a render pass. `geometry` and the lights must fit, and no GPU work may be
     /// pending. `camera` is jittered by `jitter`, and motion is measured from
-    /// `previous_view_projection`, which is unjittered.
+    /// `previous_view_projection`, which is unjittered. `depth` is the depth AOV's copy.
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &mut self,
@@ -114,8 +116,11 @@ impl View {
         extent: [u32; 2],
         pattern: u32,
         shadows: vk::DeviceAddress,
+        depth: vk::DeviceAddress,
         dome: dome::Constants,
-    ) {
+    ) -> Result<(), String> {
+        let unproject = invert(&camera.view_projection.map(|r| r.map(f64::from)))
+            .ok_or("the camera's view-projection matrix is singular")?;
         self.drawn.bytes().fill(0);
         let parts = [
             gpu::bytes(lights),
@@ -135,6 +140,7 @@ impl View {
         let constants = Constants {
             camera: *camera,
             previous_view_projection: *previous_view_projection,
+            unproject: unproject.map(|r| r.map(|v| v as f32)),
             lights: address(0),
             light_tiles: address(1),
             tile_lights: address(2),
@@ -158,6 +164,7 @@ impl View {
             visible: self.visible.address,
             drawn: self.drawn.address,
             shadows,
+            depth,
             dome,
         };
         let bytes = gpu::bytes(std::slice::from_ref(&constants));
@@ -196,6 +203,7 @@ impl View {
                 &vk::DependencyInfo::default().memory_barriers(&[written]),
             );
         }
+        Ok(())
     }
 
     pub fn constants(&self) -> vk::DeviceAddress {

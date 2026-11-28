@@ -5,7 +5,6 @@
 // src/shadow.rs mirrors it.
 struct Constants
 {
-    float4 unproject[4];
     View *camera;
     float *points;
     uint2 *vertices;
@@ -20,8 +19,6 @@ struct Constants
     Atomic<uint> *flags;
     // min x, min y, min(across - 1 - x), min(across - 1 - y), so all start at 0xffffffff.
     Atomic<uint> *bounds;
-    // 1 - clip depth, 1 where nothing was drawn.
-    float *depth;
     Owner *page_owners;
     State *state;
     uint *indirect;
@@ -172,15 +169,10 @@ void mark(uint3 thread : SV_DispatchThreadID)
     uint columns = (extent.x + LIGHT_TILE - 1) / LIGHT_TILE;
     for (uint k = thread.x; k < push.count; k += push.stride)
     {
-        float d = p->depth[k];
-        if (d >= 1)
+        if (v->depth[k] >= 1)
             continue;
         uint2 pixel = uint2(k % extent.x, k / extent.x);
-        float2 xy = (float2(pixel) + 0.5) / float2(extent) * 2 - 1;
-        float4 c = float4(xy, 1 - d, 1);
-        float4 h = float4(dot(p->unproject[0], c), dot(p->unproject[1], c),
-                          dot(p->unproject[2], c), dot(p->unproject[3], c));
-        float3 P = h.xyz / h.w;
+        float3 P = unproject(v, k);
         float w = dot(v->view_projection[3], float4(P, 1));
         uint2 listed = v->light_tiles[pixel.y / LIGHT_TILE * columns + pixel.x / LIGHT_TILE];
         for (uint slot = listed.x; slot < listed.x + listed.y; slot++)

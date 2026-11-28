@@ -417,8 +417,9 @@ impl Renderer {
                 [w, h],
                 self.film.pattern(),
                 shadows,
+                target.depth_copy.address,
                 dome,
-            );
+            )?;
             self.cull.record(cb, geometry, view);
         }
         self.commands.mark("cull")?;
@@ -447,7 +448,7 @@ impl Renderer {
         if let Some((geometry, view)) = drawn {
             let moving = self.geometry.moved_instances(&moved, &update);
             let commands = &mut self.commands;
-            (self.shadows).record(commands, geometry, view, target, moving.as_deref())?;
+            (self.shadows).record(commands, geometry, view, moving.as_deref())?;
         } else {
             Shadows::skip(&mut self.commands)?;
         }

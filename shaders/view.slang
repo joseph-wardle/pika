@@ -290,6 +290,7 @@ struct View
     // The camera position (w = 1), or the direction to it (w = 0).
     float4 eye;
     float4 previous_view_projection[4];
+    float4 unproject[4];
     Light *lights;
     uint2 *light_tiles;
     uint *tile_lights;
@@ -315,6 +316,8 @@ struct View
     uint *visible;
     Atomic<uint> *drawn;
     Shadow *shadows;
+    // 1 - clip depth, 1 where nothing was drawn.
+    float *depth;
     Dome dome;
 };
 
@@ -326,4 +329,13 @@ float4 transform(float4 rows[4], float4 v)
 float4 project(View *view, float4 world)
 {
     return transform(view->view_projection, world);
+}
+
+// The point drawn at pixel k's centre.
+float3 unproject(View *view, uint k)
+{
+    uint2 pixel = uint2(k % view->extent.x, k / view->extent.x);
+    float2 xy = (float2(pixel) + 0.5) / float2(view->extent) * 2 - 1;
+    float4 h = transform(view->unproject, float4(xy, 1 - view->depth[k], 1));
+    return h.xyz / h.w;
 }

@@ -14,7 +14,6 @@ use crate::geometry::{Addresses, Geometry};
 use crate::gpu::{self, Buffer};
 use crate::light::{self, Caster, Light};
 use crate::link;
-use crate::target::Target;
 use crate::transform::{Camera, Instance, invert};
 use crate::view::View;
 
@@ -79,7 +78,6 @@ impl Shadow {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Constants {
-    unproject: [[f32; 4]; 4],
     camera: vk::DeviceAddress,
     points: vk::DeviceAddress,
     vertices: vk::DeviceAddress,
@@ -92,7 +90,6 @@ struct Constants {
     tiles: vk::DeviceAddress,
     flags: vk::DeviceAddress,
     bounds: vk::DeviceAddress,
-    depth: vk::DeviceAddress,
     page_owners: vk::DeviceAddress,
     state: vk::DeviceAddress,
     indirect: vk::DeviceAddress,
@@ -236,7 +233,6 @@ pub struct Shadows {
     /// The pool or the maps are new, so every tile must let go of its page before the next record.
     clean: bool,
     frame: u32,
-    unproject: [[f32; 4]; 4],
     extent: [u32; 2],
     recorded: bool,
     warned: [bool; 2],
@@ -307,7 +303,6 @@ impl Shadows {
             coarsest: [None; 2],
             clean: true,
             frame: 0,
-            unproject: [[0.0; 4]; 4],
             extent: [0; 2],
             recorded: false,
             warned: [false; 2],
@@ -500,7 +495,6 @@ impl Shadows {
             });
         }
         self.fitted = made;
-        self.unproject = unproject.map(|r| r.map(|v| v as f32));
         self.extent = extent;
         Ok(())
     }
@@ -517,7 +511,6 @@ impl Shadows {
         commands: &mut Commands,
         geometry: &Addresses,
         camera: &View,
-        target: &Target,
         moved: Option<&[u32]>,
     ) -> Result<(), String> {
         self.recorded = false;
@@ -557,7 +550,6 @@ impl Shadows {
             })
             .collect();
         let constants = Constants {
-            unproject: self.unproject,
             camera: camera.constants(),
             points: geometry.points,
             vertices: geometry.vertices,
@@ -570,7 +562,6 @@ impl Shadows {
             tiles: maps.tiles.address,
             flags: maps.flags.address,
             bounds: maps.bounds.address,
-            depth: target.depth_copy.address,
             page_owners: pool.owners.address,
             state: self.state.address,
             indirect: self.indirect.address,
