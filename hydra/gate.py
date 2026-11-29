@@ -21,6 +21,8 @@ def testUsdviewInputFunction(appController):
     cap = int(os.environ.get("GATE_CAP", "0"))
     if cap:
         view.SetRendererSetting("pika:textureCap", cap)
+    # ALab is in centimetres.
+    view.SetRendererSetting("pika:occlusionDistance", 150.0)
     view.SetPhysicalWindowSize(WIDTH, HEIGHT)
     settings = appController._dataModel.viewSettings
     settings.displayRender = True
