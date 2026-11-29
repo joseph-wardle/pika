@@ -319,7 +319,8 @@ struct View
     // In pixels from the pixel's centre.
     float2 jitter;
     uint pattern;
-    uint unused;
+    // Scene units within which surfaces on screen block the dome's light.
+    float occlusion_distance;
     float *points;
     float *normals;
     float *smooth;

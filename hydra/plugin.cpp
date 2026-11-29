@@ -31,7 +31,8 @@ namespace {
 
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          ((textureCap, "pika:textureCap"))((shadowPool, "pika:shadowPool"))(
-                             (sunThreshold, "pika:sunThreshold")));
+                             (sunThreshold, "pika:sunThreshold"))(
+                             (occlusionDistance, "pika:occlusionDistance")));
 
 class PikaRenderPass final : public HdRenderPass {
 public:
@@ -62,6 +63,10 @@ protected:
         // usdview sends a double, husk a float.
         VtValue sun = VtValue::Cast<float>(delegate->GetRenderSetting(_tokens->sunThreshold));
         frame.sun_threshold = sun.IsEmpty() ? 10.0f : sun.UncheckedGet<float>();
+        VtValue distance =
+            VtValue::Cast<float>(delegate->GetRenderSetting(_tokens->occlusionDistance));
+        frame.occlusion_distance =
+            distance.IsEmpty() ? 1.0f : std::max(distance.UncheckedGet<float>(), 0.0f);
         // Unsent is shown, as Storm reads it. Solaris never sends it.
         frame.dome_light_camera_visibility = delegate->GetRenderSetting<bool>(
             HdRenderSettingsTokens->domeLightCameraVisibility, true);
@@ -273,7 +278,9 @@ private:
         {"Texture cap (texels a side, 0 for none)", _tokens->textureCap, VtValue(0)},
         {"Shadow pool (MB)", _tokens->shadowPool, VtValue(256)},
         {"Sun threshold (dome light above it casts shadows, 0 for none)", _tokens->sunThreshold,
-         VtValue(10.0f)}};
+         VtValue(10.0f)},
+        {"Occlusion distance (scene units, 0 for none)", _tokens->occlusionDistance,
+         VtValue(1.0f)}};
 };
 
 } // namespace

@@ -83,6 +83,9 @@ pub struct Frame<'a> {
     pub shadow_pool: u32,
     /// `pika:sunThreshold`, or 0 for no sun.
     pub sun_threshold: f32,
+    /// `pika:occlusionDistance`: scene units within which surfaces on screen block the dome's
+    /// light, or 0 for none.
+    pub occlusion_distance: f32,
     /// Hydra's `domeLightCameraVisibility`: whether the lit dome's sky is drawn behind the scene.
     pub dome_light_camera_visibility: bool,
 }
@@ -178,6 +181,7 @@ struct Inputs {
     texture_cap: u32,
     shadow_pool: u32,
     sun_threshold: f32,
+    occlusion_distance: f32,
     dome_light_camera_visibility: bool,
 }
 
@@ -191,6 +195,7 @@ impl Inputs {
             texture_cap: frame.texture_cap,
             shadow_pool: frame.shadow_pool,
             sun_threshold: frame.sun_threshold,
+            occlusion_distance: frame.occlusion_distance,
             dome_light_camera_visibility: frame.dome_light_camera_visibility,
         }
     }
@@ -420,6 +425,7 @@ impl Renderer {
                 &tiles,
                 [w, h],
                 self.film.pattern(),
+                inputs.occlusion_distance,
                 shadows,
                 target.depth_copy.address,
                 target.occlusion.address,

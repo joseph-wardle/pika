@@ -62,13 +62,14 @@ export PXR_PLUGINPATH_NAME=$PWD/target/hydra
 usdview --renderer Pika hydra/scenes/look/room.usda
 ```
 
-Three render settings tune Pika. usdview lists them in its Hydra settings, and husk reads them from the stage's render settings:
+Four render settings tune Pika. usdview lists them in its Hydra settings, and husk reads them from the stage's render settings:
 
 | Setting | What it does |
 | --- | --- |
 | `pika:textureCap` | Caps every texture to this many texels a side. 0, the default, means no cap. |
 | `pika:shadowPool` | The shadow cache's size in MB, 256 by default, with as much again for moving meshes. A view that needs more draws its farthest shadows coarser, with a warning. |
 | `pika:sunThreshold` | Parts of a dome light's sky brighter than this are lifted out as a sun that casts shadows. 10 by default, and 0 means no sun. |
+| `pika:occlusionDistance` | Surfaces on screen within this many scene units darken the dome light's diffuse light. 1 by default, and 0 means none. |
 
 For a production-sized scene, `corpus/fetch.sh` downloads [ALab](https://dpel.aswf.io/alab/) 2.3.0 (108 GB) into `corpus/`, which git ignores. `hydra/gate.sh` times its playback. Set `PIKA_STATS` to a file to record any run's timings, and summarise them with `hydra/stats.py`. Each script's header says what it does and how to run it.
 

@@ -14,8 +14,6 @@ struct Push
 [[vk::push_constant]]
 ConstantBuffer<Push> push;
 
-// Scene units within which surfaces on screen block the dome's light.
-static const float REACH = 1.0;
 static const uint STEPS = 8;
 
 float slice_angle(float3 V, float3 axis, float3 d)
@@ -76,6 +74,7 @@ Occlusion scan(View *view, uint2 x)
     float2 pixel = float2(x) + 0.5;
     float2 ndc = pixel / float2(view->extent) * 2 - 1;
     float3 u = pattern(view, pixel);
+    float distance = view->occlusion_distance;
     for (uint i = 0; i < SLICES; i++)
     {
         float phi = (i + u.x) * 3.1415927 / SLICES;
@@ -89,7 +88,7 @@ Occlusion scan(View *view, uint2 x)
         s.occluded = 0;
         float3 horizon = sin(s.normal) * V - cos(s.normal) * s.axis;
         float3 up = n / max(length(float2(dot(n, V), dot(n, s.axis))), 1e-4);
-        float reach = REACH / length(across);
+        float reach = distance / length(across);
         for (int side = -1; side <= 1 && reach >= 1; side += 2)
         {
             for (uint j = 0; j < STEPS; j++)
@@ -104,10 +103,10 @@ Occlusion scan(View *view, uint2 x)
                     continue;
                 float3 S = unproject(view, m);
                 float3 front = S - P;
-                if (dot(front, front) > REACH * REACH)
+                if (dot(front, front) > distance * distance)
                     continue;
                 float3 away = view->eye.w == 0 ? -view->eye.xyz : normalize(S - view->eye.xyz);
-                s.occluded |= sectors(up, horizon, front, front + away * (REACH / 2));
+                s.occluded |= sectors(up, horizon, front, front + away * (distance / 2));
             }
         }
         o.slices[i] = s;

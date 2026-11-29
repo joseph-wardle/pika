@@ -173,6 +173,7 @@ pub struct CFrame {
     texture_cap: u32,
     shadow_pool: u32,
     sun_threshold: f32,
+    occlusion_distance: f32,
     dome_light_camera_visibility: bool,
 }
 
@@ -396,6 +397,7 @@ pub unsafe extern "C" fn pika_render(
             texture_cap: f.texture_cap,
             shadow_pool: f.shadow_pool,
             sun_threshold: f.sun_threshold,
+            occlusion_distance: f.occlusion_distance,
             dome_light_camera_visibility: f.dome_light_camera_visibility,
         };
         let done = lock(handle)?.render(frame)?;
