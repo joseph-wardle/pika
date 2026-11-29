@@ -66,7 +66,7 @@ protected:
         VtValue distance =
             VtValue::Cast<float>(delegate->GetRenderSetting(_tokens->occlusionDistance));
         frame.occlusion_distance =
-            distance.IsEmpty() ? 1.0f : std::max(distance.UncheckedGet<float>(), 0.0f);
+            distance.IsEmpty() ? 1.5f : std::max(distance.UncheckedGet<float>(), 0.0f);
         // Unsent is shown, as Storm reads it. Solaris never sends it.
         frame.dome_light_camera_visibility = delegate->GetRenderSetting<bool>(
             HdRenderSettingsTokens->domeLightCameraVisibility, true);
@@ -280,7 +280,7 @@ private:
         {"Sun threshold (dome light above it casts shadows, 0 for none)", _tokens->sunThreshold,
          VtValue(10.0f)},
         {"Occlusion distance (scene units, 0 for none)", _tokens->occlusionDistance,
-         VtValue(1.0f)}};
+         VtValue(1.5f)}};
 };
 
 } // namespace
