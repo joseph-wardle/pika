@@ -14,7 +14,7 @@ struct Push
 [[vk::push_constant]]
 ConstantBuffer<Push> push;
 
-static const uint STEPS = 8;
+static const uint STEPS = 16;
 
 float slice_angle(float3 V, float3 axis, float3 d)
 {
