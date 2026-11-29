@@ -86,7 +86,7 @@ CONTROLS = ["focal length +0.5 %", "half a pixel right", "aperture cropped", "un
             "constant nodes at their default",
             "dome's intensity halved", "sky upside down", "sky a quarter turn off", "sun left in the sky",
             "metal read as matte", "the sky behind shown as the other host shows it", "the sky behind a level coarser",
-            "the sun lifted from the sky behind",
+            "the sun lifted from the sky behind", "occlusion of twice the reach",
             "frame 1's reference"]
 CAGE_DRAWN = ("cage drawn on subdivided meshes", "authored normals on subdivided meshes")
 ACESCG_TO_REC709 = np.array([[1.705051, -0.621792, -0.083259],
@@ -129,6 +129,11 @@ SUMMED = 256
 BACKGROUND = 8192
 # Recorded again with usdview's dome light textures shown, since usdrecord hides them by default.
 SHOWN = {"background"}
+# Pika's default pika:occlusionDistance (hydra/plugin.cpp).
+OCCLUSION_DISTANCE = 1.5
+# How far Pika's mean open share over a band may be from the reference's: half of one of 32
+# sectors over a half circle, at the steepest cosine weight.
+OPEN = math.pi / 64
 
 
 def usdrecord_host():
@@ -1206,6 +1211,56 @@ def skylight(sky, n):
     return out * sky.radiance / np.pi
 
 
+# Where occlusion rays aim, over [0, 1]², enough to read an open share within 0.01.
+OPEN_GRID = (np.stack(np.meshgrid(np.arange(32), np.arange(32)), -1).reshape(-1, 2) + 0.5) / 32
+# Open shares by what they are cast from, since most controls move no surface.
+OPENS = {}
+
+
+def unoccluded(p, n, face, own, world, reach, control):
+    """The cosine-weighted share of directions about `n` that meet no surface within `reach`.
+    Directions below the face are open, as Pika counts them."""
+    if control == "occlusion of twice the reach":
+        reach *= 2
+    key = (p.tobytes(), n.tobytes(), face.tobytes(), own.tobytes(), world.tobytes(), reach)
+    if key in OPENS:
+        return OPENS[key]
+    out = np.ones(len(p))
+    OPENS[key] = out
+    # Only a triangle with a corner above the face and within reach can block.
+    centre = world.mean(axis=1)
+    radius = np.linalg.norm(world - centre[:, None], axis=-1).max(axis=1)
+    pairs = [(np.zeros(0, int), np.zeros(0, int))]
+    chunk = max(1, PAIRS // len(world))
+    for first in range(0, len(p), chunk):
+        q, f = p[first:first + chunk], face[first:first + chunk]
+        above = (np.einsum("tkc,nc->ntk", world, f) - dot(q, f)[:, None, None]).max(axis=-1) > 1e-6
+        above[np.arange(len(q)), own[first:first + chunk]] = False
+        close = np.linalg.norm(centre - q[:, None], axis=-1) < reach + radius
+        at, tri = np.nonzero(above & close)
+        pairs.append((at + first, tri))
+    at, tri = (np.concatenate(a) for a in zip(*pairs))
+    if not len(at):
+        return out
+    k, at = np.unique(at, return_inverse=True)
+    m = n[k]
+    t = normalize(np.cross(np.where(np.abs(m[:, 1:2]) < 0.9, (0, 1, 0), (1, 0, 0)), m))
+    b = np.cross(m, t)
+    o, v0 = p[k][at], world[tri, 0]
+    e1, e2 = world[tri, 1] - v0, world[tri, 2] - v0
+    blocked = np.zeros(len(k))
+    for u, v in OPEN_GRID:
+        r, a = math.sqrt(u), 2 * math.pi * v
+        d = t * r * math.cos(a) + b * r * math.sin(a) + m * math.sqrt(1 - u)
+        hu, hv, ht, det = intersect(o, d[at], v0, e1, e2)
+        hit = (det != 0) & (hu >= 0) & (hv >= 0) & (hu + hv <= 1) & (ht > 1e-6) & (ht < reach)
+        through = np.zeros(len(k), bool)
+        through[at[hit]] = True
+        blocked += through & (dot(d, face[k]) > 0)
+    out[k] = 1 - blocked / len(OPEN_GRID)
+    return out
+
+
 def mirrored(sky, n, toward):
     if sky.texels is None:
         return np.broadcast_to(sky.radiance, (len(n), 3))
@@ -1311,7 +1366,7 @@ def reference(stage, time, width, height, host, lowered, lit, thin, control=None
         np.array_equal(image[k], centre[k]) for k in ("color", "face", "shadow", "bounds", "cell"))
     traced = (image["textured"] or thin) and control != "unfiltered"
     if traced and same:
-        for k in ("color", "bounds", "soft", "mixed"):
+        for k in ("color", "bounds", "soft", "occlusion", "occluded", "mixed"):
             image[k] = base[k]
         return image
     if traced:
@@ -1382,6 +1437,8 @@ def filtered(image, fine, radius):
     image["color"] = sum(w * v for w, v in windows(fine["color"], k)) / total
     image["bounds"] = sum(w * v for w, v in windows(fine["bounds"], k)) / total
     image["soft"] = np.logical_or.reduce([v for _, v in windows(fine["soft"], k)])
+    image["occlusion"] = sum(w * v for w, v in windows(fine["occlusion"], k)) / total
+    image["occluded"] = np.logical_or.reduce([v for _, v in windows(fine["occluded"], k)])
     image["mixed"] = mixed(fine, image, ("face", "shadow", "cell")) | stepped(fine["color"])
 
 
@@ -1450,6 +1507,9 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
         # wholly shadowed and wholly lit.
         "soft": np.zeros((height, width), bool),
         "bounds": np.zeros((height, width, 2, 3)),
+        # Pixels partly occluded, and at each its colour fully occluded and open.
+        "occluded": np.zeros((height, width), bool),
+        "occlusion": np.zeros((height, width, 2, 3)),
         # The step of its look's image a pixel lies in, 0 for none.
         "cell": np.zeros((height, width), np.int64),
         "textured": False,
@@ -1557,9 +1617,15 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
         if sky:
             shiny = ~np.isnan(metal)
             reflected[shiny] = mirrored(sky, facing[shiny], toward[shiny])
+    ambient, clear = np.zeros((len(p), 3)), np.ones((len(p), 1))
     if sky:
+        authored = stage.GetPrimAtPath(SETTINGS).GetAttribute("pika:occlusionDistance")
+        reach = authored.Get() if host.settings and authored else OCCLUSION_DISTANCE
+        plane = normalize(front)
+        plane[dot(plane, toward) < 0] *= -1
+        clear = unoccluded(p, facing, plane, i, world, reach, control)[:, None]
         ambient = skylight(sky, facing)
-        shine, low, high = shine + ambient, low + ambient, high + ambient
+        shine, low, high = shine + ambient * clear, low + ambient * clear, high + ambient * clear
     for bit, (d, e, sin, left) in enumerate(found):
         partly = (left > 0) & (left < 1)
         shadow |= ((left == 0) * 2 + partly) << (2 * bit)
@@ -1591,6 +1657,9 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
     bounds = image["bounds"]
     bounds[hit] = np.stack([albedo * low + emitted, albedo * high + emitted], 1)
     image["soft"][hit] = (high > low).any(axis=1)
+    dark = albedo * (shine - ambient * clear) + emitted
+    image["occlusion"][hit] = np.stack([dark, dark + albedo * ambient], 1)
+    image["occluded"][hit] = (clear[:, 0] > 0) & (clear[:, 0] < 1)
     if control == "penumbrae wholly shadowed":
         # Their bounds meet, which leaves no share to compare.
         image["color"][..., :3] = np.where(image["soft"][..., None], bounds[..., 0, :], image["color"][..., :3])
@@ -1717,7 +1786,7 @@ def compare(image, ref, aovs, trusted=None):
     # Each of a still frame's samples rounds to a map texel, so a penumbra's ends stray a pixel
     # further than one ray's.
     shadow = edges(trusted["shadow"]) | (edges(trusted["shadow"], 2) & edges(trusted["soft"], 2))
-    lit = inner & ~shadow & ~ref["soft"] & ~trusted["mixed"]
+    lit = inner & ~shadow & ~ref["soft"] & ~ref["occluded"] & ~trusted["mixed"]
     for aov in aovs:
         error = np.abs(image[aov][..., :4] - ref[aov][..., :4] if aov == "color" else image[aov] - ref[aov])
         allowed = TOLERANCE[aov]
@@ -1729,19 +1798,25 @@ def compare(image, ref, aovs, trusted=None):
         if over.any():
             slack = " plus 1/256 of the value" if aov == "color" else ""
             problems.append(f"{aov} differs by up to {error[over].max():.3g} (tolerance {TOLERANCE[aov]:g}{slack})")
-    return problems + penumbrae(image, ref, inner & ref["soft"])
+    return (problems + penumbrae(image, ref, inner & ref["soft"])
+            + banded(image, ref, inner & ref["occluded"], ref["occlusion"], OPEN, "occluded",
+                     "fully occluded and open"))
 
 
 def penumbrae(image, ref, at):
-    problems = []
     bounds = np.zeros(at.shape + (2, 3))
     bounds[ref["soft"]] = ref["bounds"]
+    return banded(image, ref, at, bounds, PENUMBRA, "penumbra", "their lights wholly shadowed and wholly lit")
+
+
+def banded(image, ref, at, bounds, tolerance, kind, ends):
+    problems = []
     low, high = bounds[at][:, 0], bounds[at][:, 1]
     color = image["color"][at][:, :3]
     allowed = TOLERANCE["color"] + np.abs(high) / 256
     out = ((color < low - allowed) | (color > high + allowed)).any(axis=1)
     if out.any():
-        problems.append(f"{out.sum()} penumbra pixels lie outside their lights wholly shadowed and wholly lit")
+        problems.append(f"{out.sum()} {kind} pixels lie outside {ends}")
     span = (high - low).sum(axis=1)
     # Too little of the light to read its share from.
     seen = span > 30 * TOLERANCE["color"]
@@ -1753,11 +1828,11 @@ def penumbrae(image, ref, at):
         if band.sum() < BAND_PIXELS:
             continue
         compared += 1
-        if abs(shown[band].mean() - share[band].mean()) > PENUMBRA:
-            problems.append(f"penumbra pixels of share {a}-{b} show {shown[band].mean():.2f} of their light, "
+        if abs(shown[band].mean() - share[band].mean()) > tolerance:
+            problems.append(f"{kind} pixels of share {a}-{b} show {shown[band].mean():.2f} of their light, "
                             f"not {share[band].mean():.2f}")
     if seen.any() and not compared:
-        problems.append(f"no band holds {BAND_PIXELS} of the {seen.sum()} penumbra pixels")
+        problems.append(f"no band holds {BAND_PIXELS} of the {seen.sum()} {kind} pixels")
     return problems
 
 

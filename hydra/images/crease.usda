@@ -1,0 +1,44 @@
+#usda 1.0
+(
+    doc = """A clay floor meeting a clay wall under a constant dome light, the whole crease in frame with the sky around it: within occlusion's reach of the crease, each surface darkens by the share of the sky the other hides. Frame 2 draws the camera back."""
+    subLayers = [@settings.usda@]
+    startTimeCode = 1
+    endTimeCode = 2
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Camera "camera"
+{
+    float focalLength = 35
+    float horizontalAperture = 36
+    float verticalAperture = 20.25
+    float2 clippingRange = (0.1, 100)
+    double3 xformOp:translate.timeSamples = {
+        1: (0, 1.6, 0),
+        2: (0, 1.6, 0.8),
+    }
+    float xformOp:rotateX = -18
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+}
+
+def Mesh "floor"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(-1.6, 0, -3.2), (1.6, 0, -3.2), (1.6, 0, -6.4), (-1.6, 0, -6.4)]
+}
+
+def Mesh "wall"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(-1.6, 0, -6.4), (1.6, 0, -6.4), (1.6, 1.2, -6.4), (-1.6, 1.2, -6.4)]
+}
+
+def DomeLight "dome"
+{
+    float inputs:intensity = 1
+}
