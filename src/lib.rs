@@ -15,6 +15,7 @@ mod light;
 mod link;
 pub mod material;
 mod need;
+mod occlusion;
 mod raster;
 mod renderer;
 mod shade;

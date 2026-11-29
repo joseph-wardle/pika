@@ -330,20 +330,6 @@ float soft(Shadow *s, float3 start, float3 end, float3 nq, float w, float jitter
     return 1.0;
 }
 
-// Jimenez's interleaved gradient noise, in [0, 1).
-float noise(float2 pixel)
-{
-    return frac(52.9829189 * frac(dot(floor(pixel), float2(0.06711056, 0.00583715))));
-}
-
-// Shifted per index along Roberts' R3 so a pixel's samples spread evenly. The index cycles while
-// anything changes, so history averages a penumbra as the still sum does.
-float3 pattern(float2 pixel)
-{
-    float3 shift = float(view->pattern) * float3(0.8191725, 0.6710436, 0.5497005);
-    return frac(float3(noise(pixel), noise(pixel + float2(113, 47)), noise(pixel + float2(59, 193))) + shift);
-}
-
 // A distant light's disk stays within a tile of P's level, so its ray stays over marked pages.
 float3 across_light(Light light, Shadow *s, float3 P, float3 q, float w, float2 u)
 {
@@ -393,7 +379,7 @@ float visibility(uint light_index, float3 P)
                        dot(s->light_space[2].xyz, n));
     if (light.radius == 0 && light.shape != RECT && light.shape != DISK)
         return hard(s, q, nq, w);
-    float3 u = pattern(pixel_at(P));
+    float3 u = pattern(view, pixel_at(P));
     float3 e = across_light(light, s, P, q, w, u.xy);
     // A point below P's horizon would have P shadow itself. The light's own evaluation drops it.
     float3 v = e - P;
@@ -415,99 +401,16 @@ float visibility(uint light_index, float3 P)
     return soft(s, q, end, nq, w, u.z);
 }
 
-// Scene units within which surfaces on screen block the dome's light.
-static const float REACH = 1.0;
-static const uint SLICES = 2;
-static const uint SLICE_STEPS = 8;
-static const uint SECTORS = 32;
-
-// A screen line through P, which with the eye spans a plane holding V.
-struct Slice
-{
-    // In the plane, perpendicular to V, toward the line's positive steps.
-    float3 axis;
-    // The face normal's angle from V toward axis. Sector i starts i π / SECTORS past its horizon,
-    // so the sectors cover the half of the plane it faces.
-    float normal;
-    uint occluded;
-};
-
-// Set in occlusion_scan(), which bake/generate.cpp calls before the light loop, in uniform
-// control flow.
+// Set in load_slices(), which bake/generate.cpp calls before the light loop.
 static float3 slice_view;
 static Slice slices[SLICES];
 
-float slice_angle(float3 axis, float3 d)
+void load_slices(float3 P)
 {
-    return atan2(dot(d, axis), dot(d, slice_view));
-}
-
-// From the face's horizon in the slice toward its normal, wrapped at the normal's antipode, which
-// is below the surface. `up` is the face normal over its length in the slice, so a point on the
-// face reads 0 although snapping to a pixel moves it off the slice.
-float past_horizon(float3 up, float3 horizon, float3 d)
-{
-    return 3.1415927 / 2 - atan2(dot(d, horizon), dot(d, up));
-}
-
-// The sectors whose centres lie between the surface's front, as P sees it, and its back.
-uint sectors(float3 up, float3 horizon, float3 front, float3 back)
-{
-    float a = past_horizon(up, horizon, front);
-    float d = past_horizon(up, horizon, back) - a;
-    d -= 6.2831853 * round(d / 6.2831853);
-    float2 span = saturate(float2(min(a, a + d), max(a, a + d)) / 3.1415927) * SECTORS;
-    uint first = uint(round(span.x));
-    uint width = uint(round(span.y)) - first;
-    return width == SECTORS ? ~0u : ((1u << width) - 1) << first;
-}
-
-void occlusion_scan(float3 P)
-{
-    float3 V = normalize(eye() - P);
-    slice_view = V;
-    float3 n = face_normal(P);
-    n = dot(n, V) < 0 ? -n : n;
-    float4 clip = project(view, float4(P, 1));
-    float2 ndc = clip.xy / clip.w;
-    float2 pixel = (ndc * 0.5 + 0.5) * float2(view->extent);
-    float3 u = pattern(pixel);
-    for (uint i = 0; i < SLICES; i++)
-    {
-        float phi = (i + u.x) * 3.1415927 / SLICES;
-        float2 line = float2(cos(phi), sin(phi));
-        float4 h = transform(view->unproject, float4(ndc + line * 2 / float2(view->extent),
-                                                     clip.z / clip.w, 1));
-        float3 across = h.xyz / h.w - P;
-        Slice s;
-        s.axis = normalize(across - dot(across, V) * V);
-        s.normal = slice_angle(s.axis, n);
-        s.occluded = 0;
-        float3 horizon = sin(s.normal) * V - cos(s.normal) * s.axis;
-        float3 up = n / max(length(float2(dot(n, V), dot(n, s.axis))), 1e-4);
-        float reach = REACH / length(across);
-        for (int side = -1; side <= 1 && reach >= 1; side += 2)
-        {
-            for (uint j = 0; j < SLICE_STEPS; j++)
-            {
-                float t = (j + u.z) / SLICE_STEPS;
-                float2 q = pixel + float(side) * line * (t * t * reach);
-                if (any(q < 0) || any(q >= float2(view->extent)))
-                    break;
-                uint2 x = uint2(q);
-                uint k = x.y * view->extent.x + x.x;
-                if (all(x == uint2(pixel)) || view->depth[k] >= 1)
-                    continue;
-                float3 S = unproject(view, k);
-                float3 front = S - P;
-                if (dot(front, front) > REACH * REACH)
-                    continue;
-                float3 away = view->eye.w == 0 ? -view->eye.xyz : normalize(S - view->eye.xyz);
-                s.occluded |= sectors(up, horizon, front, front + away * (REACH / 2));
-            }
-        }
-        slices[i] = s;
-    }
+    uint2 x = min(uint2(pixel_at(P)), view->extent - 1);
+    Occlusion o = view->occlusion[x.y * view->extent.x + x.x];
+    slice_view = o.view;
+    slices = o.slices;
 }
 
 // An antiderivative of sin θ cos(θ - n).
@@ -526,7 +429,7 @@ float lobe(float n, float x, float y)
     return h.x + h.y - 2 * lobe_integral(n, float2(clamp(0.0, x, y))).x;
 }
 
-// The share of N's cosine-weighted dome light that occlusion_scan() left open. A direction past
+// The share of N's cosine-weighted dome light that the occlusion pass left open. A direction past
 // the face's horizon counts as open, so a thin translucent surface's back stays lit.
 float unoccluded(float3 N)
 {

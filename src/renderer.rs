@@ -15,6 +15,7 @@ use crate::film::Film;
 use crate::geometry::Geometry;
 use crate::gpu;
 use crate::light::{self, Tiles};
+use crate::occlusion::Occlusion;
 use crate::raster::{self, Raster};
 use crate::shade::Shade;
 use crate::shader;
@@ -153,6 +154,7 @@ pub struct Renderer {
     cull: Cull,
     dome: Dome,
     film: Film,
+    occlusion: Occlusion,
     geometry: Geometry,
     device: gpu::Device<'static>,
     pub device_name: String,
@@ -255,6 +257,7 @@ impl Renderer {
         let film = shader::compile("film")?;
         let dome = shader::compile("dome")?;
         let sky = shader::compile("sky")?;
+        let occlusion = shader::compile("occlusion")?;
         let bake = Bake::new()?;
         Ok(Self {
             store: Store::new(),
@@ -268,6 +271,7 @@ impl Renderer {
             cull: Cull::new(&device, &cull.spirv)?,
             dome: Dome::new(&device, &dome.spirv, &sky.spirv, bake)?,
             film: Film::new(&device, &film.spirv)?,
+            occlusion: Occlusion::new(&device, &occlusion.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
             device,
             device_name,
@@ -418,6 +422,7 @@ impl Renderer {
                 self.film.pattern(),
                 shadows,
                 target.depth_copy.address,
+                target.occlusion.address,
                 dome,
             )?;
             self.cull.record(cb, geometry, view);
@@ -453,6 +458,11 @@ impl Renderer {
             Shadows::skip(&mut self.commands)?;
         }
         laps.lap("shadows");
+        if let Some((_, view)) = drawn {
+            self.occlusion.record(cb, target, view);
+        }
+        self.commands.mark("occlusion")?;
+        laps.lap("occlusion");
         target.resume_rendering(cb);
         if let Some((geometry, view)) = drawn {
             let groups = self.geometry.groups();

@@ -3,6 +3,7 @@
 use ash::vk;
 
 use crate::gpu::{self, Buffer, Memory};
+use crate::occlusion::BYTES_PER_PIXEL;
 
 /// Pika's depth is reversed, 1 at the near plane and 0 at the far plane and beyond, so the
 /// depth buffer is cleared to 0.
@@ -32,6 +33,8 @@ pub struct Target {
     pub color_bytes: u64,
     /// The depth AOV, copied after the prepass.
     pub depth_copy: Buffer,
+    /// Each pixel's slices, from the occlusion pass.
+    pub occlusion: Buffer,
 }
 
 impl Target {
@@ -44,8 +47,11 @@ impl Target {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-        let depth_copy = Buffer::device_local(device, width as u64 * height as u64 * 4, usage)?;
+        let pixels = width as u64 * height as u64;
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let usage = storage | vk::BufferUsageFlags::TRANSFER_DST;
+        let depth_copy = Buffer::device_local(device, pixels * 4, usage)?;
+        let occlusion = Buffer::device_local(device, pixels * BYTES_PER_PIXEL, storage)?;
         let mut t = Self {
             device: device.raw.clone(),
             width,
@@ -57,6 +63,7 @@ impl Target {
             depth_view: vk::ImageView::null(),
             color_bytes: formats.first().map_or(0, |f| f.1 as u64),
             depth_copy,
+            occlusion,
         };
         let read = formats.iter().map(|&(f, bytes)| (f, Some(bytes)));
         for (format, bytes_per_pixel) in read.chain(unread.iter().map(|&f| (f, None))) {
@@ -109,6 +116,7 @@ impl Target {
             host: 0,
         };
         memory += self.depth_copy.memory();
+        memory += self.occlusion.memory();
         for a in &self.colors {
             memory.device += a.bytes;
             if let Some(r) = &a.readback {

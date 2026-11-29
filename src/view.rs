@@ -40,6 +40,7 @@ struct Constants {
     drawn: vk::DeviceAddress,
     shadows: vk::DeviceAddress,
     depth: vk::DeviceAddress,
+    occlusion: vk::DeviceAddress,
     dome: dome::Constants,
 }
 
@@ -117,6 +118,7 @@ impl View {
         pattern: u32,
         shadows: vk::DeviceAddress,
         depth: vk::DeviceAddress,
+        occlusion: vk::DeviceAddress,
         dome: dome::Constants,
     ) -> Result<(), String> {
         let unproject = invert(&camera.view_projection.map(|r| r.map(f64::from)))
@@ -165,6 +167,7 @@ impl View {
             drawn: self.drawn.address,
             shadows,
             depth,
+            occlusion,
             dome,
         };
         let bytes = gpu::bytes(std::slice::from_ref(&constants));

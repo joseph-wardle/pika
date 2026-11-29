@@ -283,6 +283,27 @@ float3 from_latlong(float2 uv)
 
 static const uint LIGHT_TILE = 16;
 
+static const uint SLICES = 2;
+static const uint SECTORS = 32;
+
+// A screen line through P, which with the eye spans a plane holding V.
+struct Slice
+{
+    // In the plane, perpendicular to V, toward the line's positive steps.
+    float3 axis;
+    // The face normal's angle from V toward axis. Sector i starts i π / SECTORS past its horizon,
+    // so the sectors cover the half of the plane it faces.
+    float normal;
+    uint occluded;
+};
+
+// A pixel's slices, left by shaders/occlusion.slang for shading.
+struct Occlusion
+{
+    float3 view;
+    Slice slices[SLICES];
+};
+
 struct View
 {
     // Rows of the column-vector matrix, depth reversed.
@@ -318,8 +339,23 @@ struct View
     Shadow *shadows;
     // 1 - clip depth, 1 where nothing was drawn.
     float *depth;
+    Occlusion *occlusion;
     Dome dome;
 };
+
+// Jimenez's interleaved gradient noise, in [0, 1).
+float noise(float2 pixel)
+{
+    return frac(52.9829189 * frac(dot(floor(pixel), float2(0.06711056, 0.00583715))));
+}
+
+// Shifted per index along Roberts' R3 so a pixel's samples spread evenly. The index cycles while
+// anything changes, so history averages a penumbra as the still sum does.
+float3 pattern(View *view, float2 pixel)
+{
+    float3 shift = float(view->pattern) * float3(0.8191725, 0.6710436, 0.5497005);
+    return frac(float3(noise(pixel), noise(pixel + float2(113, 47)), noise(pixel + float2(59, 193))) + shift);
+}
 
 float4 transform(float4 rows[4], float4 v)
 {

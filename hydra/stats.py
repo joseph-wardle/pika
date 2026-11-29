@@ -17,7 +17,7 @@ BUDGET_MS = 41.67
 # Sums of the frame keys named. Measured warm p95 on ALab in usdview at 1080p, not limits.
 LINES = (
     ("draw", ("gpu_draw_ms",), 4.0),
-    ("shade", ("gpu_shade_ms",), 12.0),
+    ("shade", ("gpu_occlusion_ms", "gpu_shade_ms"), 12.0),
     # Listing, drawing and copying pages. Their lookups are in shade.
     ("shadow", ("gpu_shadow_list_ms", "gpu_shadow_pages_ms", "gpu_shadow_copy_ms",
                 "gpu_shadow_live_ms"), 3.0),

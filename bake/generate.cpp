@@ -119,7 +119,7 @@ class Surface : public mx::HwSurfaceNode {
         // N, V, P, L and occlusion are HwSurfaceNode's, declared before the loop.
         g.emitComment("Pika's light loop (bake/generate.cpp)", stage);
         std::string const &vd = stage.getInputBlock(mx::HW::VERTEX_DATA).getInstance();
-        g.emitLine("occlusion_scan(P)", stage);
+        g.emitLine("load_slices(P)", stage);
         g.emitLine("Lights lights = lights_at(P, " + vd + ".link)", stage);
         g.emitLine("uint light_index", stage);
         g.emitLine("while (lights.next(light_index))", stage, false);
