@@ -13,6 +13,8 @@ normal.exr  4×4, three float channels, each texel (0.2, 0.6, 0.898), encoded as
             (153, 204, 242) / 255 so an 8-bit bake is exact at any level.
 normal.png  The same at 8 bits, as a painting tool exports it. A vector3 image declaring no
             colour space is read as it is, not as sRGB.
+steep.exr   4×4, three float channels, each texel (238, 128, 191) / 255, a normal tilted 60°
+            toward the tangent.
 greys.jpg   128×8 JPEG at quality 100, sixteen flat 8×8 greys in a row, 0, 17, 34 … 255. A
             flat block is one DC coefficient with centred chroma, so it decodes exactly, and the
             generator refuses one that doesn't.
@@ -185,6 +187,14 @@ def normal():
     out.close()
 
 
+def steep():
+    codes = np.broadcast_to(np.array([238, 128, 191], np.float32), (4, 4, 3))
+    out = oiio.ImageOutput.create("steep.exr")
+    out.open(os.path.join(HERE, "steep.exr"), oiio.ImageSpec(4, 4, 3, oiio.FLOAT))
+    out.write_image(np.ascontiguousarray(codes / 255))
+    out.close()
+
+
 def write_sky(name, pixels):
     out = oiio.ImageOutput.create(name)
     out.open(os.path.join(HERE, name), oiio.ImageSpec(64, 32, 3, oiio.FLOAT))
@@ -245,6 +255,7 @@ if __name__ == "__main__":
     mips()
     wrapped()
     normal()
+    steep()
     greys()
     acescg()
     udim()

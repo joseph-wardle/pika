@@ -87,6 +87,7 @@ CONTROLS = ["focal length +0.5 %", "half a pixel right", "aperture cropped", "un
             "dome's intensity halved", "sky upside down", "sky a quarter turn off", "sun left in the sky",
             "metal read as matte", "the sky behind shown as the other host shows it", "the sky behind a level coarser",
             "the sun lifted from the sky behind", "occlusion of twice the reach",
+            "directions below the face occluded",
             "frame 1's reference"]
 CAGE_DRAWN = ("cage drawn on subdivided meshes", "authored normals on subdivided meshes")
 ACESCG_TO_REC709 = np.array([[1.705051, -0.621792, -0.083259],
@@ -1222,7 +1223,8 @@ def unoccluded(p, n, face, own, world, reach, control):
     Directions below the face are open, as Pika counts them."""
     if control == "occlusion of twice the reach":
         reach *= 2
-    key = (p.tobytes(), n.tobytes(), face.tobytes(), own.tobytes(), world.tobytes(), reach)
+    below = control == "directions below the face occluded"
+    key = (p.tobytes(), n.tobytes(), face.tobytes(), own.tobytes(), world.tobytes(), reach, below)
     if key in OPENS:
         return OPENS[key]
     out = np.ones(len(p))
@@ -1240,9 +1242,9 @@ def unoccluded(p, n, face, own, world, reach, control):
         at, tri = np.nonzero(above & close)
         pairs.append((at + first, tri))
     at, tri = (np.concatenate(a) for a in zip(*pairs))
-    if not len(at):
+    if not len(at) and not below:
         return out
-    k, at = np.unique(at, return_inverse=True)
+    k, at = (np.arange(len(p)), at) if below else np.unique(at, return_inverse=True)
     m = n[k]
     t = normalize(np.cross(np.where(np.abs(m[:, 1:2]) < 0.9, (0, 1, 0), (1, 0, 0)), m))
     b = np.cross(m, t)
@@ -1256,7 +1258,8 @@ def unoccluded(p, n, face, own, world, reach, control):
         hit = (det != 0) & (hu >= 0) & (hv >= 0) & (hu + hv <= 1) & (ht > 1e-6) & (ht < reach)
         through = np.zeros(len(k), bool)
         through[at[hit]] = True
-        blocked += through & (dot(d, face[k]) > 0)
+        up = dot(d, face[k]) > 0
+        blocked += (through & up) | (below & ~up)
     out[k] = 1 - blocked / len(OPEN_GRID)
     return out
 
