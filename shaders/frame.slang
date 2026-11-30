@@ -52,13 +52,18 @@ float3 dome_irradiance(float3 N)
     return dome.radiance * lerp(rows[0], rows[1], f.y);
 }
 
+float matte(float alpha)
+{
+    return saturate((sqrt(alpha) - REFLECTION_ROUGHEST) / (REFLECTION_MATTE - REFLECTION_ROUGHEST));
+}
+
 // Blends the two levels about the roughness, past the last the irradiance, as EEVEE fades.
 float3 dome_radiance(float3 N, float3 L, float alpha)
 {
     Dome dome = view->dome;
     float roughness = sqrt(alpha);
-    float matte = saturate((roughness - REFLECTION_ROUGHEST) / (REFLECTION_MATTE - REFLECTION_ROUGHEST));
-    if (matte == 1)
+    float fade = matte(alpha);
+    if (fade == 1)
         return dome_irradiance(N);
     float2 uv = folded(float3(dot(dome.axes[0], L), dot(dome.axes[1], L), dot(dome.axes[2], L)));
     float level = pow(saturate(roughness / REFLECTION_ROUGHEST), REFLECTION_SPACING) * (REFLECTION_LEVELS - 1);
@@ -66,7 +71,7 @@ float3 dome_radiance(float3 N, float3 L, float alpha)
     float3 a = reflection_square(dome.reflection + 3 * reflection_level(l), int(reflection_side(l)), uv);
     float3 b = reflection_square(dome.reflection + 3 * reflection_level(l + 1), int(reflection_side(l + 1)), uv);
     float3 radiance = dome.radiance * lerp(a, b, level - l);
-    return matte == 0 ? radiance : lerp(radiance, dome_irradiance(N), matte);
+    return fade == 0 ? radiance : lerp(radiance, dome_irradiance(N), fade);
 }
 
 // Lambert's formula over the light's outline as P sees it, up to 8 corners.
@@ -429,21 +434,30 @@ float lobe(float n, float x, float y)
     return h.x + h.y - 2 * lobe_integral(n, float2(clamp(0.0, x, y))).x;
 }
 
-// The share of N's cosine-weighted dome light that the occlusion pass left open. A direction past
-// the face's horizon counts as open, so a thin translucent surface's back stays lit.
-float unoccluded(float3 N)
+// lobe() over a window that may cross ±π, where sin θ changes sign again.
+float wrapped(float n, float x, float y)
+{
+    float pi = 3.1415927;
+    return lobe(n, max(x, -pi), min(y, pi)) + lobe(n - 2 * pi, max(x - 2 * pi, -pi), y - 2 * pi)
+        + lobe(n + 2 * pi, x + 2 * pi, min(y + 2 * pi, pi));
+}
+
+// The share of a cosine lobe about D, cut to w either side in each slice, that the occlusion pass
+// left open in the sectors `read`. A direction past the face's horizon counts as open, so a thin
+// translucent surface's back stays lit.
+float unoccluded(float3 D, float w, uint read)
 {
     float occluded = 0;
     float whole = 0;
     for (uint i = 0; i < SLICES; i++)
     {
         Slice s = slices[i];
-        float2 in_plane = float2(dot(N, slice_view), dot(N, s.axis));
+        float2 in_plane = float2(dot(D, slice_view), dot(D, s.axis));
         float l = length(in_plane);
         float n = atan2(in_plane.y, in_plane.x);
-        float m = min(abs(n), 3.1415927 - abs(n));
-        whole += l * (cos(m) + m * sin(m));
-        uint bits = s.occluded;
+        n -= 6.2831853 * round((n - s.normal) / 6.2831853);
+        whole += l * wrapped(n, n - w, n + w);
+        uint bits = s.occluded & read;
         while (bits != 0)
         {
             uint first = firstbitlow(bits);
@@ -452,7 +466,7 @@ float unoccluded(float3 N)
             float horizon = s.normal - 3.1415927 / 2;
             float x = horizon + first * 3.1415927 / SECTORS;
             float y = horizon + last * 3.1415927 / SECTORS;
-            occluded += l * lobe(n, max(x, n - 3.1415927 / 2), min(y, n + 3.1415927 / 2));
+            occluded += l * lobe(n, max(x, n - w), min(y, n + w));
         }
     }
     return whole > 0 ? 1 - occluded / whole : 1;
@@ -460,5 +474,16 @@ float unoccluded(float3 N)
 
 float3 mx_environment_irradiance(float3 N)
 {
-    return dome_irradiance(N) * unoccluded(N);
+    return dome_irradiance(N) * unoccluded(N, 3.1415927 / 2, ~0u);
+}
+
+// The open share of a reflection along L, its window doubling GGX's spread from the half vector,
+// faded to N's diffuse share as dome_radiance fades. It skips the sector beside each horizon:
+// along a faceted ball's edges the depth normal is a few degrees off, and a grazing reflection
+// looks there.
+float reflection_unoccluded(float3 N, float3 L, float alpha)
+{
+    float w = min(2 * atan(alpha), 3.1415927 / 2);
+    uint inside = ~(1u | 1u << (SECTORS - 1));
+    return lerp(unoccluded(L, w, inside), unoccluded(N, 3.1415927 / 2, ~0u), matte(alpha));
 }
