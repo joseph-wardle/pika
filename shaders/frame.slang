@@ -434,56 +434,69 @@ float lobe(float n, float x, float y)
     return h.x + h.y - 2 * lobe_integral(n, float2(clamp(0.0, x, y))).x;
 }
 
-// lobe() over a window that may cross ±π, where sin θ changes sign again.
-float wrapped(float n, float x, float y)
+// The share of a cosine lobe about the angle n, from x to y, in the sectors `bits` leave occluded.
+float hidden(Slice s, uint bits, float n, float x, float y)
 {
-    float pi = 3.1415927;
-    return lobe(n, max(x, -pi), min(y, pi)) + lobe(n - 2 * pi, max(x - 2 * pi, -pi), y - 2 * pi)
-        + lobe(n + 2 * pi, x + 2 * pi, min(y + 2 * pi, pi));
+    float occluded = 0;
+    while (bits != 0)
+    {
+        uint first = firstbitlow(bits);
+        uint last = min(first + firstbitlow(~(bits >> first)), SECTORS);
+        bits &= last == SECTORS ? 0 : ~0u << last;
+        float horizon = s.normal - 3.1415927 / 2;
+        float a = horizon + first * 3.1415927 / SECTORS;
+        float b = horizon + last * 3.1415927 / SECTORS;
+        occluded += lobe(n, max(a, x), min(b, y));
+    }
+    return occluded;
 }
 
-// The share of a cosine lobe about D, cut to w either side in each slice, that the occlusion pass
-// left open in the sectors `read`. A direction past the face's horizon counts as open, so a thin
-// translucent surface's back stays lit.
-float unoccluded(float3 D, float w, uint read)
+// The share of N's cosine-weighted dome light that the occlusion pass left open. A direction past
+// the face's horizon counts as open, so a thin translucent surface's back stays lit.
+float unoccluded(float3 N)
 {
     float occluded = 0;
     float whole = 0;
     for (uint i = 0; i < SLICES; i++)
     {
         Slice s = slices[i];
-        float2 in_plane = float2(dot(D, slice_view), dot(D, s.axis));
+        float2 in_plane = float2(dot(N, slice_view), dot(N, s.axis));
         float l = length(in_plane);
         float n = atan2(in_plane.y, in_plane.x);
-        n -= 6.2831853 * round((n - s.normal) / 6.2831853);
-        whole += l * wrapped(n, n - w, n + w);
-        uint bits = s.occluded & read;
-        while (bits != 0)
-        {
-            uint first = firstbitlow(bits);
-            uint last = min(first + firstbitlow(~(bits >> first)), SECTORS);
-            bits &= last == SECTORS ? 0 : ~0u << last;
-            float horizon = s.normal - 3.1415927 / 2;
-            float x = horizon + first * 3.1415927 / SECTORS;
-            float y = horizon + last * 3.1415927 / SECTORS;
-            occluded += l * lobe(n, max(x, n - w), min(y, n + w));
-        }
+        float m = min(abs(n), 3.1415927 - abs(n));
+        whole += l * (cos(m) + m * sin(m));
+        occluded += l * hidden(s, s.occluded, n, n - 3.1415927 / 2, n + 3.1415927 / 2);
     }
     return whole > 0 ? 1 - occluded / whole : 1;
 }
 
 float3 mx_environment_irradiance(float3 N)
 {
-    return dome_irradiance(N) * unoccluded(N, 3.1415927 / 2, ~0u);
+    return dome_irradiance(N) * unoccluded(N);
 }
 
-// The open share of a reflection along L, its window doubling GGX's spread from the half vector,
-// faded to N's diffuse share as dome_radiance fades. It skips the sector beside each horizon:
-// along a faceted ball's edges the depth normal is a few degrees off, and a grazing reflection
-// looks there.
+// The open share of a reflection along L: a cosine lobe w either side in each slice, w fitted to
+// a GGX ray cast, counted only within the sectors, as a slice across a floor's reflection holds
+// it past the floor's horizon. It skips the sector beside each horizon: along a faceted ball's
+// edges the depth normal is a few degrees off. Faded as dome_radiance fades.
 float reflection_unoccluded(float3 N, float3 L, float alpha)
 {
-    float w = min(2 * atan(alpha), 3.1415927 / 2);
-    uint inside = ~(1u | 1u << (SECTORS - 1));
-    return lerp(unoccluded(L, w, inside), unoccluded(N, 3.1415927 / 2, ~0u), matte(alpha));
+    float w = min(4 * atan(alpha), 3.1415927 / 2);
+    float edge = 3.1415927 / 2 - 3.1415927 / SECTORS;
+    float occluded = 0;
+    float whole = 0;
+    for (uint i = 0; i < SLICES; i++)
+    {
+        Slice s = slices[i];
+        float2 in_plane = float2(dot(L, slice_view), dot(L, s.axis));
+        float l = length(in_plane);
+        float n = atan2(in_plane.y, in_plane.x);
+        n -= 6.2831853 * round((n - s.normal) / 6.2831853);
+        float x = max(n - w, s.normal - edge);
+        float y = min(n + w, s.normal + edge);
+        whole += l * lobe(n, x, y);
+        occluded += l * hidden(s, s.occluded & ~(1u | 1u << (SECTORS - 1)), n, x, y);
+    }
+    float open = whole > 0 ? 1 - occluded / whole : 1;
+    return lerp(open, unoccluded(N), matte(alpha));
 }
