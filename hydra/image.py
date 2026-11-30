@@ -87,7 +87,7 @@ CONTROLS = ["focal length +0.5 %", "half a pixel right", "aperture cropped", "un
             "dome's intensity halved", "sky upside down", "sky a quarter turn off", "sun left in the sky",
             "metal read as matte", "the sky behind shown as the other host shows it", "the sky behind a level coarser",
             "the sun lifted from the sky behind", "occlusion of twice the reach",
-            "directions below the face occluded",
+            "directions below the face occluded", "the depth layer as a height field",
             "frame 1's reference"]
 CAGE_DRAWN = ("cage drawn on subdivided meshes", "authored normals on subdivided meshes")
 ACESCG_TO_REC709 = np.array([[1.705051, -0.621792, -0.083259],
@@ -1264,6 +1264,30 @@ def unoccluded(p, n, face, own, world, reach, control):
     return out
 
 
+def height_field(p, n, face, reach, to_clip, eye, layer):
+    """The open share about `n` within `reach` if all behind the depth layer were solid, as a
+    screen-space scan without thickness sees it. `layer` is each pixel's distance from the eye."""
+    height, width = layer.shape
+    t = normalize(np.cross(np.where(np.abs(n[:, 1:2]) < 0.9, (0, 1, 0), (1, 0, 0)), n))
+    b = np.cross(n, t)
+    grid = (np.stack(np.meshgrid(np.arange(8), np.arange(8)), -1).reshape(-1, 2) + 0.5) / 8
+    out = np.zeros(len(p))
+    for u, v in grid:
+        r, a = math.sqrt(u), 2 * math.pi * v
+        d = t * r * math.cos(a) + b * r * math.sin(a) + n * math.sqrt(1 - u)
+        blocked = np.zeros(len(p), bool)
+        for step in (np.arange(16) + 0.5) / 16 * reach:
+            x = p + d * step
+            c = np.c_[x, np.ones(len(x))] @ np.array(to_clip)
+            px = np.floor((c[:, 0] / c[:, 3] + 1) / 2 * width).astype(int)
+            py = np.floor((1 - c[:, 1] / c[:, 3]) / 2 * height).astype(int)
+            on = (c[:, 3] > 0) & (px >= 0) & (px < width) & (py >= 0) & (py < height)
+            far = np.linalg.norm(x - eye, axis=-1)
+            blocked[on] |= far[on] > layer[py[on], px[on]] * 1.02
+        out += ~blocked | (dot(d, face) <= 0)
+    return out / len(grid)
+
+
 def mirrored(sky, n, toward):
     if sky.texels is None:
         return np.broadcast_to(sky.radiance, (len(n), 3))
@@ -1543,6 +1567,7 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
     nearest, p, bary = cast(to_clip, width, height, shift, world)
     around = footprint(to_clip, width, height, shift, world, nearest, scale)
     hit = nearest >= 0
+    layer = np.where(hit, np.linalg.norm(p - eye, axis=-1), np.inf)
     i = nearest[hit]
     p, bary = p[hit], bary[hit]
 
@@ -1626,7 +1651,10 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
         reach = authored.Get() if host.settings and authored else OCCLUSION_DISTANCE
         plane = normalize(front)
         plane[dot(plane, toward) < 0] *= -1
-        clear = unoccluded(p, facing, plane, i, world, reach, control)[:, None]
+        if control == "the depth layer as a height field":
+            clear = height_field(p, facing, plane, reach, to_clip, eye, layer)[:, None]
+        else:
+            clear = unoccluded(p, facing, plane, i, world, reach, control)[:, None]
         ambient = skylight(sky, facing)
         shine, low, high = shine + ambient * clear, low + ambient * clear, high + ambient * clear
     for bit, (d, e, sin, left) in enumerate(found):
