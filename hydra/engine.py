@@ -1,6 +1,6 @@
 """Checks what a host sees of Pika through UsdImagingGL
 
-    python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda>
+    python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -21,6 +21,9 @@ SIZE = 64
 PATIENCE = 60
 # src/film.rs SAMPLES.
 SAMPLES = 64
+# Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
+# 8-bit levels.
+ROUGHNESS = 0.45
 
 
 def gl_context():
@@ -168,7 +171,34 @@ def accumulates(path, fbo):
     print(f"engine: the moved caster started the samples again, converging in {len(frames)} frames")
 
 
-def main(clay, painted, mipped, penumbra):
+def levels(image):
+    return [[image[y * SIZE + x] >> 8 & 255 for x in range(SIZE)] for y in range(SIZE)]
+
+
+def roughness(image, final):
+    """Each pixel's mean distance from the 9 around it in its row, where `final` shows only the
+    trough, whose occlusion is constant along the crease."""
+    image, final = levels(image), levels(final)
+    distances = [abs(image[y][x] - sum(image[y][x - 4:x + 5]) / 9)
+                 for y in range(1, SIZE - 1) for x in range(4, SIZE - 4)
+                 if max(max(final[y + d][x - 4:x + 5]) for d in (-1, 0, 1)) < 50]
+    return sum(distances) / len(distances)
+
+
+def settles(path, fbo):
+    """Occlusion's noise averages out as a still accumulates."""
+    engine, stage, params = scene(path)
+    images = {s: image for image, s in accumulate(engine, stage, params, fbo)}
+    final = images[SAMPLES - 1]
+    first, last = roughness(images[0], final), roughness(final, final)
+    if not first > ROUGHNESS:
+        sys.exit(f"engine: the control failed: the trough's first sample is {first:.2f} rough, not over {ROUGHNESS}")
+    if not last < ROUGHNESS:
+        sys.exit(f"engine: the trough's occlusion converged {last:.2f} rough, not under {ROUGHNESS}")
+    print(f"engine: the trough's occlusion went from {first:.2f} rough to {last:.2f}")
+
+
+def main(clay, painted, mipped, penumbra, trough):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -254,9 +284,10 @@ def main(clay, painted, mipped, penumbra):
         sys.exit("engine: the cap changing did not release the held raise")
     print(f"engine: the cap changed to 4 released the held raise in {frames} frames")
     accumulates(penumbra, fbo)
+    settles(trough, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 5:
+    if len(sys.argv) != 6:
         sys.exit(__doc__)
     main(*sys.argv[1:])
