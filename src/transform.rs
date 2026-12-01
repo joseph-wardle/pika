@@ -508,6 +508,7 @@ mod tests {
                 ..Default::default()
             }),
             categories: Some(InstanceCategories::default()),
+            moving: false,
         };
         let inner = Instancer {
             path: "/inner".into(),
@@ -524,6 +525,7 @@ mod tests {
                 scales: Some(vec![[1.0, 2.0, -3.0]]),
             }),
             categories: Some(InstanceCategories::default()),
+            moving: false,
         };
         (outer, inner)
     }

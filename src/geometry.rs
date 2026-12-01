@@ -1406,6 +1406,7 @@ mod tests {
             material: None,
             render_tag: None,
             categories: None,
+            moving: false,
         }
     }
 

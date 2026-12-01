@@ -45,6 +45,9 @@ pub struct Mesh {
     pub render_tag: Option<String>,
     /// Light-link and shadow-link collection tokens.
     pub categories: Option<Vec<String>>,
+    /// Set for the rest of the session once the points or transform change after their first
+    /// sync. The bake sees only meshes that never moved.
+    pub moving: bool,
 }
 
 /// The prototype is drawn once per index, using that index of the instancer's primvars. It is
@@ -64,6 +67,8 @@ pub struct Instancer {
     pub transform: Option<[f64; 16]>,
     pub primvars: Option<InstancePrimvars>,
     pub categories: Option<InstanceCategories>,
+    /// As a mesh's, set by its transform or instance primvars.
+    pub moving: bool,
 }
 
 /// Light-link and shadow-link categories per instance. Each distinct set is stored once.
@@ -360,6 +365,9 @@ pub struct Moved {
     pub draws: bool,
     pub materials: BTreeSet<u64>,
     pub lights: bool,
+    /// A mesh or instancer that never moved changed its shape, placement or visibility, was
+    /// removed, or began moving. The bake restarts.
+    pub statics: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -464,6 +472,7 @@ impl Store {
                 material: None,
                 render_tag: None,
                 categories: None,
+                moving: false,
             },
         );
         self.moved.layout = true;
@@ -471,10 +480,11 @@ impl Store {
     }
 
     pub fn remove_mesh(&mut self, id: u64) -> Result<(), String> {
-        self.meshes.remove(&id).ok_or_else(|| stale("mesh", id))?;
+        let mesh = self.meshes.remove(&id).ok_or_else(|| stale("mesh", id))?;
         self.triangles.remove(&id);
         self.stats.removed += 1;
         self.moved.layout = true;
+        self.moved.statics |= !mesh.moving;
         Ok(())
     }
 
@@ -498,7 +508,9 @@ impl Store {
         let cage = fanned(&topology.face_vertex_counts);
         let drawn = (topology.refined.as_ref()).map_or(cage, |r| fanned(&r.face_vertex_counts));
         self.triangles.insert(id, [cage, drawn]);
-        self.moved.layout |= write(&mut self.stats.mesh, &mut mesh.topology, topology, bytes);
+        let changed = write(&mut self.stats.mesh, &mut mesh.topology, topology, bytes);
+        self.moved.layout |= changed;
+        self.moved.statics |= changed && !mesh.moving;
         Ok(())
     }
 
@@ -508,6 +520,8 @@ impl Store {
         let count = mesh.points.as_ref().map(Vec::len);
         let resized = count != Some(points.len());
         if write(&mut self.stats.mesh, &mut mesh.points, points, bytes) {
+            self.moved.statics |= !mesh.moving;
+            mesh.moving |= count.is_some();
             if resized {
                 self.moved.layout = true;
             } else {
@@ -525,6 +539,7 @@ impl Store {
         let kind = |n: &Option<Normals>| n.as_ref().map(|n| (n.interpolation, n.values.len()));
         let reshaped = mesh.normals.as_ref().map(kind) != Some(kind(&normals));
         if write(&mut self.stats.mesh, &mut mesh.normals, normals, bytes) {
+            self.moved.statics |= !mesh.moving;
             if reshaped {
                 self.moved.layout = true;
             } else {
@@ -587,15 +602,20 @@ impl Store {
 
     pub fn set_transform(&mut self, id: u64, transform: [f64; 16]) -> Result<(), String> {
         let mesh = self.meshes.get_mut(&id).ok_or_else(|| stale("mesh", id))?;
+        let first = mesh.transform.is_none();
         if write(&mut self.stats.mesh, &mut mesh.transform, transform, MATRIX) {
             self.moved.transforms.insert(id);
+            self.moved.statics |= !mesh.moving;
+            mesh.moving |= !first;
         }
         Ok(())
     }
 
     pub fn set_visible(&mut self, id: u64, visible: bool) -> Result<(), String> {
         let mesh = self.meshes.get_mut(&id).ok_or_else(|| stale("mesh", id))?;
-        self.moved.draws |= write(&mut self.stats.mesh, &mut mesh.visible, visible, 1);
+        let changed = write(&mut self.stats.mesh, &mut mesh.visible, visible, 1);
+        self.moved.draws |= changed;
+        self.moved.statics |= changed && !mesh.moving;
         Ok(())
     }
 
@@ -608,12 +628,14 @@ impl Store {
             .as_ref()
             .map_or(0, |i| i.instancer.len() + 4 * i.indices.len());
         let mesh = self.meshes.get_mut(&id).ok_or_else(|| stale("mesh", id))?;
-        self.moved.draws |= write(
+        let changed = write(
             &mut self.stats.mesh,
             &mut mesh.instancing,
             instancing,
             bytes,
         );
+        self.moved.draws |= changed;
+        self.moved.statics |= changed && !mesh.moving;
         Ok(())
     }
 
@@ -629,7 +651,9 @@ impl Store {
     pub fn set_render_tag(&mut self, id: u64, tag: String) -> Result<(), String> {
         let bytes = tag.len();
         let mesh = self.meshes.get_mut(&id).ok_or_else(|| stale("mesh", id))?;
-        self.moved.draws |= write(&mut self.stats.mesh, &mut mesh.render_tag, tag, bytes);
+        let changed = write(&mut self.stats.mesh, &mut mesh.render_tag, tag, bytes);
+        self.moved.draws |= changed;
+        self.moved.statics |= changed && !mesh.moving;
         Ok(())
     }
 
@@ -653,6 +677,7 @@ impl Store {
             transform: None,
             primvars: None,
             categories: None,
+            moving: false,
         };
         self.instancers.insert(id, instancer);
         self.moved.draws = true;
@@ -660,11 +685,10 @@ impl Store {
     }
 
     pub fn remove_instancer(&mut self, id: u64) -> Result<(), String> {
-        self.instancers
-            .remove(&id)
-            .ok_or_else(|| stale("instancer", id))?;
+        let instancer = (self.instancers.remove(&id)).ok_or_else(|| stale("instancer", id))?;
         self.stats.removed += 1;
         self.moved.draws = true;
+        self.moved.statics |= !instancer.moving;
         Ok(())
     }
 
@@ -680,12 +704,14 @@ impl Store {
             .instancers
             .get_mut(&id)
             .ok_or_else(|| stale("instancer", id))?;
-        self.moved.draws |= write(
+        let changed = write(
             &mut self.stats.instancer,
             &mut instancer.parent,
             parent,
             bytes,
         );
+        self.moved.draws |= changed;
+        self.moved.statics |= changed && !instancer.moving;
         Ok(())
     }
 
@@ -694,12 +720,16 @@ impl Store {
             .instancers
             .get_mut(&id)
             .ok_or_else(|| stale("instancer", id))?;
-        self.moved.draws |= write(
+        let first = instancer.transform.is_none();
+        let changed = write(
             &mut self.stats.instancer,
             &mut instancer.transform,
             transform,
             MATRIX,
         );
+        self.moved.draws |= changed;
+        self.moved.statics |= changed && !instancer.moving;
+        instancer.moving |= changed && !first;
         Ok(())
     }
 
@@ -719,12 +749,16 @@ impl Store {
             .instancers
             .get_mut(&id)
             .ok_or_else(|| stale("instancer", id))?;
-        self.moved.draws |= write(
+        let first = instancer.primvars.is_none();
+        let changed = write(
             &mut self.stats.instancer,
             &mut instancer.primvars,
             primvars,
             bytes,
         );
+        self.moved.draws |= changed;
+        self.moved.statics |= changed && !instancer.moving;
+        instancer.moving |= changed && !first;
         Ok(())
     }
 
@@ -1651,6 +1685,54 @@ mod tests {
         let stats = store.end_sync();
         assert_eq!((stats.inserted, stats.removed), (2, 1));
         assert_eq!(store.end_sync(), Stats::default());
+    }
+
+    #[test]
+    fn a_prim_is_static_until_it_moves() {
+        let mut store = Store::new();
+        let a = drawn(&mut store, "/a", None);
+        store.set_transform(a, [1.0; 16]).unwrap();
+        assert!(store.take_moved().statics, "first synced");
+        store.set_transform(a, [1.0; 16]).unwrap();
+        store.set_visible(a, true).unwrap();
+        assert!(!store.take_moved().statics, "resent unchanged");
+        store.set_visible(a, false).unwrap();
+        assert!(
+            store.take_moved().statics && !store.meshes[&a].moving,
+            "hidden"
+        );
+
+        // Control: the first move flags the static scene, and later ones leave it be.
+        store.set_transform(a, [2.0; 16]).unwrap();
+        assert!(store.take_moved().statics && store.meshes[&a].moving);
+        store.set_transform(a, [3.0; 16]).unwrap();
+        store.set_visible(a, true).unwrap();
+        store.remove_mesh(a).unwrap();
+        assert!(!store.take_moved().statics, "moving");
+
+        let b = drawn(&mut store, "/b", None);
+        store.take_moved();
+        store.set_points(b, vec![[1.0; 3]; 4]).unwrap();
+        assert!(
+            store.take_moved().statics && store.meshes[&b].moving,
+            "deformed"
+        );
+        let c = drawn(&mut store, "/c", None);
+        store.take_moved();
+        store.remove_mesh(c).unwrap();
+        assert!(store.take_moved().statics, "removed while still");
+
+        let i = store.insert_instancer("/i".into());
+        store
+            .set_instance_primvars(i, InstancePrimvars::default())
+            .unwrap();
+        assert!(store.take_moved().statics && !store.instancers[&i].moving);
+        let spread = InstancePrimvars {
+            translations: Some(vec![[1.0; 3]]),
+            ..InstancePrimvars::default()
+        };
+        store.set_instance_primvars(i, spread).unwrap();
+        assert!(store.take_moved().statics && store.instancers[&i].moving);
     }
 
     fn drawn(store: &mut Store, path: &str, instancing: Option<Instancing>) -> u64 {
