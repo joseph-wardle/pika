@@ -283,6 +283,27 @@ float3 from_latlong(float2 uv)
 
 static const uint LIGHT_TILE = 16;
 
+static const uint SLICES = 2;
+static const uint SECTORS = 32;
+
+// A screen line through P, which with the eye spans a plane holding V.
+struct Slice
+{
+    // In the plane, perpendicular to V, toward the line's positive steps.
+    float3 axis;
+    // The face normal's angle from V toward axis. Sector i starts i π / SECTORS past its horizon,
+    // so the sectors cover the half of the plane it faces.
+    float normal;
+    uint occluded;
+};
+
+// A pixel's slices, left by shaders/occlusion.slang for shading.
+struct Occlusion
+{
+    float3 view;
+    Slice slices[SLICES];
+};
+
 struct View
 {
     // Rows of the column-vector matrix, depth reversed.
@@ -290,6 +311,7 @@ struct View
     // The camera position (w = 1), or the direction to it (w = 0).
     float4 eye;
     float4 previous_view_projection[4];
+    float4 unproject[4];
     Light *lights;
     uint2 *light_tiles;
     uint *tile_lights;
@@ -297,7 +319,8 @@ struct View
     // In pixels from the pixel's centre.
     float2 jitter;
     uint pattern;
-    uint unused;
+    // Scene units within which surfaces on screen block the dome's light.
+    float occlusion_distance;
     float *points;
     float *normals;
     float *smooth;
@@ -315,8 +338,25 @@ struct View
     uint *visible;
     Atomic<uint> *drawn;
     Shadow *shadows;
+    // 1 - clip depth, 1 where nothing was drawn.
+    float *depth;
+    Occlusion *occlusion;
     Dome dome;
 };
+
+// Jimenez's interleaved gradient noise, in [0, 1).
+float noise(float2 pixel)
+{
+    return frac(52.9829189 * frac(dot(floor(pixel), float2(0.06711056, 0.00583715))));
+}
+
+// Shifted per index along Roberts' R3 so a pixel's samples spread evenly. The index cycles while
+// anything changes, so history averages a penumbra as the still sum does.
+float3 pattern(View *view, float2 pixel)
+{
+    float3 shift = float(view->pattern) * float3(0.8191725, 0.6710436, 0.5497005);
+    return frac(float3(noise(pixel), noise(pixel + float2(113, 47)), noise(pixel + float2(59, 193))) + shift);
+}
 
 float4 transform(float4 rows[4], float4 v)
 {
@@ -326,4 +366,13 @@ float4 transform(float4 rows[4], float4 v)
 float4 project(View *view, float4 world)
 {
     return transform(view->view_projection, world);
+}
+
+// The point drawn at pixel k's centre.
+float3 unproject(View *view, uint k)
+{
+    uint2 pixel = uint2(k % view->extent.x, k / view->extent.x);
+    float2 xy = (float2(pixel) + 0.5) / float2(view->extent) * 2 - 1;
+    float4 h = transform(view->unproject, float4(xy, 1 - view->depth[k], 1));
+    return h.xyz / h.w;
 }

@@ -33,7 +33,7 @@ uint2 tile(float3 P)
     return view->light_tiles[xy.y * grid.x + xy.x];
 }
 
-float3 mx_environment_irradiance(float3 N)
+float3 dome_irradiance(float3 N)
 {
     Dome dome = view->dome;
     float3 d = float3(dot(dome.axes[0], N), dot(dome.axes[1], N), dot(dome.axes[2], N));
@@ -52,21 +52,26 @@ float3 mx_environment_irradiance(float3 N)
     return dome.radiance * lerp(rows[0], rows[1], f.y);
 }
 
+float matte(float alpha)
+{
+    return saturate((sqrt(alpha) - REFLECTION_ROUGHEST) / (REFLECTION_MATTE - REFLECTION_ROUGHEST));
+}
+
 // Blends the two levels about the roughness, past the last the irradiance, as EEVEE fades.
 float3 dome_radiance(float3 N, float3 L, float alpha)
 {
     Dome dome = view->dome;
     float roughness = sqrt(alpha);
-    float matte = saturate((roughness - REFLECTION_ROUGHEST) / (REFLECTION_MATTE - REFLECTION_ROUGHEST));
-    if (matte == 1)
-        return mx_environment_irradiance(N);
+    float fade = matte(alpha);
+    if (fade == 1)
+        return dome_irradiance(N);
     float2 uv = folded(float3(dot(dome.axes[0], L), dot(dome.axes[1], L), dot(dome.axes[2], L)));
     float level = pow(saturate(roughness / REFLECTION_ROUGHEST), REFLECTION_SPACING) * (REFLECTION_LEVELS - 1);
     uint l = min(uint(level), REFLECTION_LEVELS - 2);
     float3 a = reflection_square(dome.reflection + 3 * reflection_level(l), int(reflection_side(l)), uv);
     float3 b = reflection_square(dome.reflection + 3 * reflection_level(l + 1), int(reflection_side(l + 1)), uv);
     float3 radiance = dome.radiance * lerp(a, b, level - l);
-    return matte == 0 ? radiance : lerp(radiance, mx_environment_irradiance(N), matte);
+    return fade == 0 ? radiance : lerp(radiance, dome_irradiance(N), fade);
 }
 
 // Lambert's formula over the light's outline as P sees it, up to 8 corners.
@@ -166,13 +171,19 @@ struct Lights
     }
 }
 
+// The plane depth describes. Its derivatives need uniform control flow.
+float3 face_normal(float3 P)
+{
+    float3 g = cross(ddx(P), ddy(P));
+    return dot(g, g) > 0 ? normalize(g) : float3(0);
+}
+
 // Set in lights_at() for its uniform control flow. Changing bake/generate.cpp's call re-bakes.
 static float3 shadow_normal;
 
 Lights lights_at(float3 P, int link)
 {
-    float3 g = cross(ddx(P), ddy(P));
-    shadow_normal = dot(g, g) > 0 ? normalize(g) : float3(0);
+    shadow_normal = face_normal(P);
     uint2 t = tile(P);
     Lights lights;
     lights.P = P;
@@ -324,20 +335,6 @@ float soft(Shadow *s, float3 start, float3 end, float3 nq, float w, float jitter
     return 1.0;
 }
 
-// Jimenez's interleaved gradient noise, in [0, 1).
-float noise(float2 pixel)
-{
-    return frac(52.9829189 * frac(dot(floor(pixel), float2(0.06711056, 0.00583715))));
-}
-
-// Shifted per index along Roberts' R3 so a pixel's samples spread evenly. The index cycles while
-// anything changes, so history averages a penumbra as the still sum does.
-float3 pattern(float2 pixel)
-{
-    float3 shift = float(view->pattern) * float3(0.8191725, 0.6710436, 0.5497005);
-    return frac(float3(noise(pixel), noise(pixel + float2(113, 47)), noise(pixel + float2(59, 193))) + shift);
-}
-
 // A distant light's disk stays within a tile of P's level, so its ray stays over marked pages.
 float3 across_light(Light light, Shadow *s, float3 P, float3 q, float w, float2 u)
 {
@@ -387,7 +384,7 @@ float visibility(uint light_index, float3 P)
                        dot(s->light_space[2].xyz, n));
     if (light.radius == 0 && light.shape != RECT && light.shape != DISK)
         return hard(s, q, nq, w);
-    float3 u = pattern(pixel_at(P));
+    float3 u = pattern(view, pixel_at(P));
     float3 e = across_light(light, s, P, q, w, u.xy);
     // A point below P's horizon would have P shadow itself. The light's own evaluation drops it.
     float3 v = e - P;
@@ -407,4 +404,100 @@ float visibility(uint light_index, float3 P)
         end = to_light(s, P + (e - P) * max(l - s->near, 0) / l);
     }
     return soft(s, q, end, nq, w, u.z);
+}
+
+// Set in load_slices(), which bake/generate.cpp calls before the light loop.
+static float3 slice_view;
+static Slice slices[SLICES];
+
+void load_slices(float3 P)
+{
+    uint2 x = min(uint2(pixel_at(P)), view->extent - 1);
+    Occlusion o = view->occlusion[x.y * view->extent.x + x.x];
+    slice_view = o.view;
+    slices = o.slices;
+}
+
+// An antiderivative of sin θ cos(θ - n).
+float2 lobe_integral(float n, float2 t)
+{
+    return t * sin(n) / 2 - cos(2 * t - n) / 4;
+}
+
+// ∫ |sin θ| cos(θ - n) dθ from x to y, within π / 2 of n. θ is the angle from V, and |sin θ| is
+// the share of directions a slice holds at θ.
+float lobe(float n, float x, float y)
+{
+    if (x >= y)
+        return 0;
+    float2 h = lobe_integral(n, float2(x, y));
+    return h.x + h.y - 2 * lobe_integral(n, float2(clamp(0.0, x, y))).x;
+}
+
+// The share of a cosine lobe about the angle n, from x to y, in the sectors `bits` leave occluded.
+float hidden(Slice s, uint bits, float n, float x, float y)
+{
+    float occluded = 0;
+    while (bits != 0)
+    {
+        uint first = firstbitlow(bits);
+        uint last = min(first + firstbitlow(~(bits >> first)), SECTORS);
+        bits &= last == SECTORS ? 0 : ~0u << last;
+        float horizon = s.normal - 3.1415927 / 2;
+        float a = horizon + first * 3.1415927 / SECTORS;
+        float b = horizon + last * 3.1415927 / SECTORS;
+        occluded += lobe(n, max(a, x), min(b, y));
+    }
+    return occluded;
+}
+
+// The share of N's cosine-weighted dome light that the occlusion pass left open. A direction past
+// the face's horizon counts as open, so a thin translucent surface's back stays lit.
+float unoccluded(float3 N)
+{
+    float occluded = 0;
+    float whole = 0;
+    for (uint i = 0; i < SLICES; i++)
+    {
+        Slice s = slices[i];
+        float2 in_plane = float2(dot(N, slice_view), dot(N, s.axis));
+        float l = length(in_plane);
+        float n = atan2(in_plane.y, in_plane.x);
+        float m = min(abs(n), 3.1415927 - abs(n));
+        whole += l * (cos(m) + m * sin(m));
+        occluded += l * hidden(s, s.occluded, n, n - 3.1415927 / 2, n + 3.1415927 / 2);
+    }
+    return whole > 0 ? 1 - occluded / whole : 1;
+}
+
+// No multi-bounce fit, which bounced light would count twice.
+float3 mx_environment_irradiance(float3 N)
+{
+    return dome_irradiance(N) * unoccluded(N);
+}
+
+// The open share of a reflection along L: a cosine lobe w either side in each slice, w fitted to
+// a GGX ray cast, counted only within the sectors, as a slice across a floor's reflection holds
+// it past the floor's horizon. It skips the sector beside each horizon: along a faceted ball's
+// edges the depth normal is a few degrees off. Faded as dome_radiance fades.
+float reflection_unoccluded(float3 N, float3 L, float alpha)
+{
+    float w = min(4 * atan(alpha), 3.1415927 / 2);
+    float edge = 3.1415927 / 2 - 3.1415927 / SECTORS;
+    float occluded = 0;
+    float whole = 0;
+    for (uint i = 0; i < SLICES; i++)
+    {
+        Slice s = slices[i];
+        float2 in_plane = float2(dot(L, slice_view), dot(L, s.axis));
+        float l = length(in_plane);
+        float n = atan2(in_plane.y, in_plane.x);
+        n -= 6.2831853 * round((n - s.normal) / 6.2831853);
+        float x = max(n - w, s.normal - edge);
+        float y = min(n + w, s.normal + edge);
+        whole += l * lobe(n, x, y);
+        occluded += l * hidden(s, s.occluded & ~(1u | 1u << (SECTORS - 1)), n, x, y);
+    }
+    float open = whole > 0 ? 1 - occluded / whole : 1;
+    return lerp(open, unoccluded(N), matte(alpha));
 }

@@ -1,0 +1,31 @@
+#usda 1.0
+(
+    doc = """Two quads meeting at a right angle, opening toward usdview's default camera, under a constant dome light: the scene hydra/engine.py accumulates occlusion in."""
+    defaultPrim = "world"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "world"
+{
+    def Mesh "upper"
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1, 0, 0), (1, 0, 0), (1, 1.1, 1.1), (-1, 1.1, 1.1)]
+    }
+
+    def Mesh "lower"
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1, -1.1, 1.1), (1, -1.1, 1.1), (1, 0, 0), (-1, 0, 0)]
+    }
+
+    def DomeLight "dome"
+    {
+        float inputs:intensity = 1
+    }
+}

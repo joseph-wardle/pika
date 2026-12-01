@@ -86,7 +86,9 @@ CONTROLS = ["focal length +0.5 %", "half a pixel right", "aperture cropped", "un
             "constant nodes at their default",
             "dome's intensity halved", "sky upside down", "sky a quarter turn off", "sun left in the sky",
             "metal read as matte", "the sky behind shown as the other host shows it", "the sky behind a level coarser",
-            "the sun lifted from the sky behind",
+            "the sun lifted from the sky behind", "occlusion of twice the reach",
+            "directions below the face occluded", "the depth layer as a height field",
+            "reflections occluded as diffuse light",
             "frame 1's reference"]
 CAGE_DRAWN = ("cage drawn on subdivided meshes", "authored normals on subdivided meshes")
 ACESCG_TO_REC709 = np.array([[1.705051, -0.621792, -0.083259],
@@ -129,6 +131,14 @@ SUMMED = 256
 BACKGROUND = 8192
 # Recorded again with usdview's dome light textures shown, since usdrecord hides them by default.
 SHOWN = {"background"}
+# Pika's default pika:occlusionDistance (hydra/plugin.cpp).
+OCCLUSION_DISTANCE = 1.5
+# How far Pika's mean open share over a band may be from the reference's: half of one of 32
+# sectors over a half circle, at the steepest cosine weight.
+OPEN = math.pi / 64
+# The same for a white metal's reflection against a GGX ray cast, measured at polished.usda's
+# crease, where Pika's two slices a frame miss some of the lobe's tail.
+GLOSSY = 0.1
 
 
 def usdrecord_host():
@@ -1206,6 +1216,134 @@ def skylight(sky, n):
     return out * sky.radiance / np.pi
 
 
+# Where occlusion rays aim, over [0, 1]², enough to read an open share within 0.01.
+OPEN_GRID = (np.stack(np.meshgrid(np.arange(32), np.arange(32)), -1).reshape(-1, 2) + 0.5) / 32
+# Open shares by what they are cast from, since most controls move no surface.
+OPENS = {}
+
+
+def blockers(p, face, own, polygons, world, reach):
+    """Pixel and triangle pairs where the triangle has a corner above the face and within reach,
+    as only such a triangle can block. A pixel's own polygon never does, as a quad's fold is
+    lost to the depth Pika scans."""
+    centre = world.mean(axis=1)
+    radius = np.linalg.norm(world - centre[:, None], axis=-1).max(axis=1)
+    pairs = [(np.zeros(0, int), np.zeros(0, int))]
+    chunk = max(1, PAIRS // len(world))
+    for first in range(0, len(p), chunk):
+        q, f = p[first:first + chunk], face[first:first + chunk]
+        above = (np.einsum("tkc,nc->ntk", world, f) - dot(q, f)[:, None, None]).max(axis=-1) > 1e-6
+        above &= polygons != own[first:first + chunk, None]
+        close = np.linalg.norm(centre - q[:, None], axis=-1) < reach + radius
+        at, tri = np.nonzero(above & close)
+        pairs.append((at + first, tri))
+    return (np.concatenate(a) for a in zip(*pairs))
+
+
+def met(o, d, at, tri, world, count, reach):
+    """Whether each of `count` pixels' rays, one per pair, meets its triangle within `reach`."""
+    v0 = world[tri, 0]
+    hu, hv, ht, det = intersect(o, d, v0, world[tri, 1] - v0, world[tri, 2] - v0)
+    hit = (det != 0) & (hu >= 0) & (hv >= 0) & (hu + hv <= 1) & (ht > 1e-6) & (ht < reach)
+    through = np.zeros(count, bool)
+    through[at[hit]] = True
+    return through
+
+
+def tangents(n):
+    t = normalize(np.cross(np.where(np.abs(n[:, 1:2]) < 0.9, (0, 1, 0), (1, 0, 0)), n))
+    return t, np.cross(n, t)
+
+
+def unoccluded(p, n, face, own, polygons, world, reach, control):
+    """The cosine-weighted share of directions about `n` that meet no surface within `reach`.
+    Directions below the face are open, as Pika counts them."""
+    if control == "occlusion of twice the reach":
+        reach *= 2
+    below = control == "directions below the face occluded"
+    key = ("diffuse", p.tobytes(), n.tobytes(), face.tobytes(), own.tobytes(), world.tobytes(), reach, below)
+    if key in OPENS:
+        return OPENS[key]
+    out = np.ones(len(p))
+    OPENS[key] = out
+    at, tri = blockers(p, face, own, polygons, world, reach)
+    if not len(at) and not below:
+        return out
+    k, at = (np.arange(len(p)), at) if below else np.unique(at, return_inverse=True)
+    m = n[k]
+    t, b = tangents(m)
+    blocked = np.zeros(len(k))
+    for u, v in OPEN_GRID:
+        r, a = math.sqrt(u), 2 * math.pi * v
+        d = t * r * math.cos(a) + b * r * math.sin(a) + m * math.sqrt(1 - u)
+        up = dot(d, face[k]) > 0
+        blocked += (met(p[k][at], d[at], at, tri, world, len(k), reach) & up) | (below & ~up)
+    out[k] = 1 - blocked / len(OPEN_GRID)
+    return out
+
+
+def glossy(p, n, toward, alpha, face, own, polygons, world, reach):
+    """The share of a white metal's GGX reflection that meets no surface within `reach`, its rays
+    drawn by its normals and weighted by Smith's height-correlated shadowing."""
+    key = ("glossy", p.tobytes(), n.tobytes(), toward.tobytes(), alpha.tobytes(), face.tobytes(),
+           own.tobytes(), world.tobytes(), reach)
+    if key in OPENS:
+        return OPENS[key]
+    out = np.ones(len(p))
+    OPENS[key] = out
+    at, tri = blockers(p, face, own, polygons, world, reach)
+    if not len(at):
+        return out
+    k, at = np.unique(at, return_inverse=True)
+    m, v, a2 = n[k], toward[k], alpha[k] ** 2
+    t, b = tangents(m)
+    nv = dot(m, v)
+
+    def smith(c):
+        c = np.clip(c, 1e-6, 1)
+        return (np.sqrt(1 + a2 * (1 - c * c) / (c * c)) - 1) / 2
+
+    total, clear = np.zeros(len(k)), np.zeros(len(k))
+    for u, s in OPEN_GRID:
+        # GGX's normals by D cos θ: tan² θ = α² u / (1 - u).
+        c = 1 / np.sqrt(1 + a2 * u / (1 - u))
+        r, a = np.sqrt(1 - c * c)[:, None], 2 * math.pi * s
+        h = t * r * math.cos(a) + b * r * math.sin(a) + m * c[:, None]
+        vh = dot(v, h)
+        d = 2 * vh[:, None] * h - v
+        nl = dot(m, d)
+        w = np.where((nl > 0) & (vh > 0), vh / (nv * c * (1 + smith(nv) + smith(nl))), 0)
+        up = dot(d, face[k]) > 0
+        total += w
+        clear += w * ~(met(p[k][at], d[at], at, tri, world, len(k), reach) & up)
+    out[k] = clear / np.maximum(total, 1e-12)
+    return out
+
+
+def height_field(p, n, face, reach, to_clip, eye, layer):
+    """The open share about `n` within `reach` if all behind the depth layer were solid, as a
+    screen-space scan without thickness sees it. `layer` is each pixel's distance from the eye."""
+    height, width = layer.shape
+    t = normalize(np.cross(np.where(np.abs(n[:, 1:2]) < 0.9, (0, 1, 0), (1, 0, 0)), n))
+    b = np.cross(n, t)
+    grid = (np.stack(np.meshgrid(np.arange(8), np.arange(8)), -1).reshape(-1, 2) + 0.5) / 8
+    out = np.zeros(len(p))
+    for u, v in grid:
+        r, a = math.sqrt(u), 2 * math.pi * v
+        d = t * r * math.cos(a) + b * r * math.sin(a) + n * math.sqrt(1 - u)
+        blocked = np.zeros(len(p), bool)
+        for step in (np.arange(16) + 0.5) / 16 * reach:
+            x = p + d * step
+            c = np.c_[x, np.ones(len(x))] @ np.array(to_clip)
+            px = np.floor((c[:, 0] / c[:, 3] + 1) / 2 * width).astype(int)
+            py = np.floor((1 - c[:, 1] / c[:, 3]) / 2 * height).astype(int)
+            on = (c[:, 3] > 0) & (px >= 0) & (px < width) & (py >= 0) & (py < height)
+            far = np.linalg.norm(x - eye, axis=-1)
+            blocked[on] |= far[on] > layer[py[on], px[on]] * 1.02
+        out += ~blocked | (dot(d, face) <= 0)
+    return out / len(grid)
+
+
 def mirrored(sky, n, toward):
     if sky.texels is None:
         return np.broadcast_to(sky.radiance, (len(n), 3))
@@ -1311,7 +1449,7 @@ def reference(stage, time, width, height, host, lowered, lit, thin, control=None
         np.array_equal(image[k], centre[k]) for k in ("color", "face", "shadow", "bounds", "cell"))
     traced = (image["textured"] or thin) and control != "unfiltered"
     if traced and same:
-        for k in ("color", "bounds", "soft", "mixed"):
+        for k in ("color", "bounds", "soft", "occlusion", "occluded", "mixed"):
             image[k] = base[k]
         return image
     if traced:
@@ -1382,6 +1520,8 @@ def filtered(image, fine, radius):
     image["color"] = sum(w * v for w, v in windows(fine["color"], k)) / total
     image["bounds"] = sum(w * v for w, v in windows(fine["bounds"], k)) / total
     image["soft"] = np.logical_or.reduce([v for _, v in windows(fine["soft"], k)])
+    image["occlusion"] = sum(w * v for w, v in windows(fine["occlusion"], k)) / total
+    image["occluded"] = np.logical_or.reduce([v for _, v in windows(fine["occluded"], k)])
     image["mixed"] = mixed(fine, image, ("face", "shadow", "cell")) | stepped(fine["color"])
 
 
@@ -1450,6 +1590,10 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
         # wholly shadowed and wholly lit.
         "soft": np.zeros((height, width), bool),
         "bounds": np.zeros((height, width, 2, 3)),
+        # Pixels partly occluded, and at each its colour fully occluded and open.
+        "occluded": np.zeros((height, width), bool),
+        "occlusion": np.zeros((height, width, 2, 3)),
+        "shiny": np.zeros((height, width), bool),
         # The step of its look's image a pixel lies in, 0 for none.
         "cell": np.zeros((height, width), np.int64),
         "textured": False,
@@ -1478,8 +1622,10 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
             casting = np.concatenate([world, np.array([[list(v) for v in o["points"]] for o in moved])])
             faces = faces + [o["face"][0] for o in moved]
     nearest, p, bary = cast(to_clip, width, height, shift, world)
+    polygons = face_ids(tris)
     around = footprint(to_clip, width, height, shift, world, nearest, scale)
     hit = nearest >= 0
+    layer = np.where(hit, np.linalg.norm(p - eye, axis=-1), np.inf)
     i = nearest[hit]
     p, bary = p[hit], bary[hit]
 
@@ -1549,17 +1695,33 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
     shadow = np.zeros(len(p), int)
     found = lights(stage, time, axis, toward, p, facing, paths, host, lit, (i, casting, faces), sky, control)
     reflected = np.zeros((len(p), 3))
-    if not np.isnan(metal).all():
+    shiny = ~np.isnan(metal)
+    if shiny.any():
         if found:
             raise ValueError("a metal's highlight of a light has no closed form: light it by a dome alone")
         if mirror and (metal > 0).any():
             raise ValueError("a rough metal has a closed form only under a dome light with no image")
         if sky:
-            shiny = ~np.isnan(metal)
             reflected[shiny] = mirrored(sky, facing[shiny], toward[shiny])
+    ambient, clear, gloss = np.zeros((len(p), 3)), np.ones((len(p), 1)), np.ones((len(p), 1))
     if sky:
+        authored = stage.GetPrimAtPath(SETTINGS).GetAttribute("pika:occlusionDistance")
+        reach = authored.Get() if host.settings and authored else OCCLUSION_DISTANCE
+        plane = normalize(front)
+        plane[dot(plane, toward) < 0] *= -1
+        if control == "the depth layer as a height field":
+            clear = height_field(p, facing, plane, reach, to_clip, eye, layer)[:, None]
+        else:
+            clear = unoccluded(p, facing, plane, polygons[i], polygons, world, reach, control)[:, None]
+        if control == "reflections occluded as diffuse light":
+            gloss = clear
+        elif shiny.any():
+            gloss[shiny, 0] = glossy(p[shiny], facing[shiny], toward[shiny], metal[shiny] ** 2,
+                                     plane[shiny], polygons[i][shiny], polygons, world, reach)
+            # A reflection's open share steps where its rays pass an edge, as a texture does.
+            image["textured"] |= bool(((gloss[shiny] > 0) & (gloss[shiny] < 1)).any())
         ambient = skylight(sky, facing)
-        shine, low, high = shine + ambient, low + ambient, high + ambient
+        shine, low, high = shine + ambient * clear, low + ambient * clear, high + ambient * clear
     for bit, (d, e, sin, left) in enumerate(found):
         partly = (left > 0) & (left < 1)
         shadow |= ((left == 0) * 2 + partly) << (2 * bit)
@@ -1575,22 +1737,26 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
         raise ValueError("a surface is seen from further round than the angle its closed form holds within")
     albedo = np.array([l.albedo for l in looks])[i]
     emission = np.array([l.emission for l in looks])[i]
-    emitted = emission + sampled("image")[0] + reflected
+    emitted = emission + sampled("image")[0] + reflected * gloss
     color = np.c_[albedo * shine + emitted, np.ones(len(p))]
     clip = np.c_[p, np.ones(len(p))] @ np.array(to_clip)
     depth = (clip[:, 2] / clip[:, 3] + 1) / 2
     if control == "unconverted depth":
         depth = 1 - depth
-    face = face_ids(tris)
     image["color"][hit] = color
     image["cell"][hit] = cells
     image["depth"][hit] = depth
     image["normal"][hit] = n
-    image["face"][hit] = face[i]
+    image["face"][hit] = polygons[i]
     image["shadow"][hit] = shadow
     bounds = image["bounds"]
     bounds[hit] = np.stack([albedo * low + emitted, albedo * high + emitted], 1)
     image["soft"][hit] = (high > low).any(axis=1)
+    dark = albedo * (shine - ambient * clear) + emitted - reflected * gloss
+    image["occlusion"][hit] = np.stack([dark, dark + albedo * ambient + reflected], 1)
+    image["shiny"][hit] = shiny
+    partly = ((clear > 0) & (clear < 1))[:, 0] & albedo.any(axis=1)
+    image["occluded"][hit] = partly | ((gloss > 0) & (gloss < 1))[:, 0] & shiny
     if control == "penumbrae wholly shadowed":
         # Their bounds meet, which leaves no share to compare.
         image["color"][..., :3] = np.where(image["soft"][..., None], bounds[..., 0, :], image["color"][..., :3])
@@ -1717,7 +1883,7 @@ def compare(image, ref, aovs, trusted=None):
     # Each of a still frame's samples rounds to a map texel, so a penumbra's ends stray a pixel
     # further than one ray's.
     shadow = edges(trusted["shadow"]) | (edges(trusted["shadow"], 2) & edges(trusted["soft"], 2))
-    lit = inner & ~shadow & ~ref["soft"] & ~trusted["mixed"]
+    lit = inner & ~shadow & ~ref["soft"] & ~ref["occluded"] & ~trusted["mixed"]
     for aov in aovs:
         error = np.abs(image[aov][..., :4] - ref[aov][..., :4] if aov == "color" else image[aov] - ref[aov])
         allowed = TOLERANCE[aov]
@@ -1729,19 +1895,28 @@ def compare(image, ref, aovs, trusted=None):
         if over.any():
             slack = " plus 1/256 of the value" if aov == "color" else ""
             problems.append(f"{aov} differs by up to {error[over].max():.3g} (tolerance {TOLERANCE[aov]:g}{slack})")
-    return problems + penumbrae(image, ref, inner & ref["soft"])
+    occluded = inner & ref["occluded"] & ~trusted["mixed"]
+    return (problems + penumbrae(image, ref, inner & ref["soft"])
+            + banded(image, ref, occluded & ~ref["shiny"], ref["occlusion"], OPEN, "occluded",
+                     "fully occluded and open")
+            + banded(image, ref, occluded & ref["shiny"], ref["occlusion"], GLOSSY, "reflecting",
+                     "fully occluded and open"))
 
 
 def penumbrae(image, ref, at):
-    problems = []
     bounds = np.zeros(at.shape + (2, 3))
     bounds[ref["soft"]] = ref["bounds"]
+    return banded(image, ref, at, bounds, PENUMBRA, "penumbra", "their lights wholly shadowed and wholly lit")
+
+
+def banded(image, ref, at, bounds, tolerance, kind, ends):
+    problems = []
     low, high = bounds[at][:, 0], bounds[at][:, 1]
     color = image["color"][at][:, :3]
     allowed = TOLERANCE["color"] + np.abs(high) / 256
     out = ((color < low - allowed) | (color > high + allowed)).any(axis=1)
     if out.any():
-        problems.append(f"{out.sum()} penumbra pixels lie outside their lights wholly shadowed and wholly lit")
+        problems.append(f"{out.sum()} {kind} pixels lie outside {ends}")
     span = (high - low).sum(axis=1)
     # Too little of the light to read its share from.
     seen = span > 30 * TOLERANCE["color"]
@@ -1753,11 +1928,11 @@ def penumbrae(image, ref, at):
         if band.sum() < BAND_PIXELS:
             continue
         compared += 1
-        if abs(shown[band].mean() - share[band].mean()) > PENUMBRA:
-            problems.append(f"penumbra pixels of share {a}-{b} show {shown[band].mean():.2f} of their light, "
+        if abs(shown[band].mean() - share[band].mean()) > tolerance:
+            problems.append(f"{kind} pixels of share {a}-{b} show {shown[band].mean():.2f} of their light, "
                             f"not {share[band].mean():.2f}")
     if seen.any() and not compared:
-        problems.append(f"no band holds {BAND_PIXELS} of the {seen.sum()} penumbra pixels")
+        problems.append(f"no band holds {BAND_PIXELS} of the {seen.sum()} {kind} pixels")
     return problems
 
 

@@ -14,7 +14,6 @@ use crate::geometry::{Addresses, Geometry};
 use crate::gpu::{self, Buffer};
 use crate::light::{self, Caster, Light};
 use crate::link;
-use crate::target::Target;
 use crate::transform::{Camera, Instance, invert};
 use crate::view::View;
 
@@ -79,7 +78,6 @@ impl Shadow {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Constants {
-    unproject: [[f32; 4]; 4],
     camera: vk::DeviceAddress,
     points: vk::DeviceAddress,
     vertices: vk::DeviceAddress,
@@ -92,7 +90,6 @@ struct Constants {
     tiles: vk::DeviceAddress,
     flags: vk::DeviceAddress,
     bounds: vk::DeviceAddress,
-    depth: vk::DeviceAddress,
     page_owners: vk::DeviceAddress,
     state: vk::DeviceAddress,
     indirect: vk::DeviceAddress,
@@ -169,17 +166,11 @@ struct Maps {
     tiles: Buffer,
     flags: Buffer,
     bounds: Buffer,
-    depth: Buffer,
     last: Buffer,
 }
 
 impl Maps {
-    fn new(
-        device: &gpu::Device,
-        shadows: u64,
-        pixels: u64,
-        instances: u64,
-    ) -> Result<Self, String> {
+    fn new(device: &gpu::Device, shadows: u64, instances: u64) -> Result<Self, String> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let buffer = |bytes| Buffer::device_local(device, bytes, usage);
         Ok(Self {
@@ -188,15 +179,12 @@ impl Maps {
             tiles: buffer(shadows * TILE_BYTES)?,
             flags: buffer(shadows * TILE_BYTES)?,
             bounds: buffer(shadows * BOUND_BYTES)?,
-            depth: buffer(pixels * 4)?,
             last: buffer(instances * LAST_BYTES)?,
         })
     }
 
-    fn holds(&self, shadows: u64, pixels: u64, instances: u64) -> bool {
-        self.pages.size >= shadows * TILE_BYTES
-            && self.depth.size >= pixels * 4
-            && self.last.size >= instances * LAST_BYTES
+    fn holds(&self, shadows: u64, instances: u64) -> bool {
+        self.pages.size >= shadows * TILE_BYTES && self.last.size >= instances * LAST_BYTES
     }
 }
 
@@ -245,7 +233,6 @@ pub struct Shadows {
     /// The pool or the maps are new, so every tile must let go of its page before the next record.
     clean: bool,
     frame: u32,
-    unproject: [[f32; 4]; 4],
     extent: [u32; 2],
     recorded: bool,
     warned: [bool; 2],
@@ -316,7 +303,6 @@ impl Shadows {
             coarsest: [None; 2],
             clean: true,
             frame: 0,
-            unproject: [[0.0; 4]; 4],
             extent: [0; 2],
             recorded: false,
             warned: [false; 2],
@@ -438,12 +424,11 @@ impl Shadows {
         self.coarsest[0] = (!fitted.is_empty()).then_some(coarsest);
         let levels = coarsest.saturating_sub(finest) as u32 + 1;
         let count = (fitted.len() + local.len()).max(1) as u64;
-        let pixels = u64::from(extent[0]) * u64::from(extent[1]);
         let instances = u64::from(addresses.instance_count).max(1);
-        if !(self.maps.as_ref()).is_some_and(|m| m.holds(count, pixels, instances)) {
+        if !(self.maps.as_ref()).is_some_and(|m| m.holds(count, instances)) {
             // Free the old maps before allocating the new ones.
             self.maps = None;
-            self.maps = Some(Maps::new(device, count, pixels, instances)?);
+            self.maps = Some(Maps::new(device, count, instances)?);
             self.clean = true;
         }
         let tiles = self.maps.as_ref().map_or(0, |m| m.tiles.address);
@@ -510,7 +495,6 @@ impl Shadows {
             });
         }
         self.fitted = made;
-        self.unproject = unproject.map(|r| r.map(|v| v as f32));
         self.extent = extent;
         Ok(())
     }
@@ -527,7 +511,6 @@ impl Shadows {
         commands: &mut Commands,
         geometry: &Addresses,
         camera: &View,
-        target: &Target,
         moved: Option<&[u32]>,
     ) -> Result<(), String> {
         self.recorded = false;
@@ -567,7 +550,6 @@ impl Shadows {
             })
             .collect();
         let constants = Constants {
-            unproject: self.unproject,
             camera: camera.constants(),
             points: geometry.points,
             vertices: geometry.vertices,
@@ -580,7 +562,6 @@ impl Shadows {
             tiles: maps.tiles.address,
             flags: maps.flags.address,
             bounds: maps.bounds.address,
-            depth: maps.depth.address,
             page_owners: pool.owners.address,
             state: self.state.address,
             indirect: self.indirect.address,
@@ -621,7 +602,6 @@ impl Shadows {
         self.clean = false;
         self.held = std::mem::take(&mut self.fitted);
         self.coarsest[1] = self.coarsest[0];
-        target.copy_out(cb, 1, maps.depth.raw);
         let written = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -866,9 +846,7 @@ impl Shadows {
     pub fn memory(&self) -> gpu::Memory {
         let mut memory = self.constants.memory();
         if let Some(m) = &self.maps {
-            for b in [
-                &m.table, &m.pages, &m.tiles, &m.flags, &m.bounds, &m.depth, &m.last,
-            ] {
+            for b in [&m.table, &m.pages, &m.tiles, &m.flags, &m.bounds, &m.last] {
                 memory += b.memory();
             }
         }

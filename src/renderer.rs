@@ -15,6 +15,7 @@ use crate::film::Film;
 use crate::geometry::Geometry;
 use crate::gpu;
 use crate::light::{self, Tiles};
+use crate::occlusion::Occlusion;
 use crate::raster::{self, Raster};
 use crate::shade::Shade;
 use crate::shader;
@@ -82,6 +83,9 @@ pub struct Frame<'a> {
     pub shadow_pool: u32,
     /// `pika:sunThreshold`, or 0 for no sun.
     pub sun_threshold: f32,
+    /// `pika:occlusionDistance`: scene units within which surfaces on screen block the dome's
+    /// light, or 0 for none.
+    pub occlusion_distance: f32,
     /// Hydra's `domeLightCameraVisibility`: whether the lit dome's sky is drawn behind the scene.
     pub dome_light_camera_visibility: bool,
 }
@@ -129,8 +133,9 @@ impl Frame<'_> {
     }
 }
 
-/// The colour AOV's place among a frame's three AOVs: colour, depth and normal.
+/// The places of the colour and depth AOVs among a frame's three: colour, depth and normal.
 const COLOR: usize = 0;
+const DEPTH: usize = 1;
 
 /// OpenGL's far plane.
 const FAR: f32 = 1.0;
@@ -152,6 +157,7 @@ pub struct Renderer {
     cull: Cull,
     dome: Dome,
     film: Film,
+    occlusion: Occlusion,
     geometry: Geometry,
     device: gpu::Device<'static>,
     pub device_name: String,
@@ -175,6 +181,7 @@ struct Inputs {
     texture_cap: u32,
     shadow_pool: u32,
     sun_threshold: f32,
+    occlusion_distance: f32,
     dome_light_camera_visibility: bool,
 }
 
@@ -188,6 +195,7 @@ impl Inputs {
             texture_cap: frame.texture_cap,
             shadow_pool: frame.shadow_pool,
             sun_threshold: frame.sun_threshold,
+            occlusion_distance: frame.occlusion_distance,
             dome_light_camera_visibility: frame.dome_light_camera_visibility,
         }
     }
@@ -254,6 +262,7 @@ impl Renderer {
         let film = shader::compile("film")?;
         let dome = shader::compile("dome")?;
         let sky = shader::compile("sky")?;
+        let occlusion = shader::compile("occlusion")?;
         let bake = Bake::new()?;
         Ok(Self {
             store: Store::new(),
@@ -267,6 +276,7 @@ impl Renderer {
             cull: Cull::new(&device, &cull.spirv)?,
             dome: Dome::new(&device, &dome.spirv, &sky.spirv, bake)?,
             film: Film::new(&device, &film.spirv)?,
+            occlusion: Occlusion::new(&device, &occlusion.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
             device,
             device_name,
@@ -415,9 +425,12 @@ impl Renderer {
                 &tiles,
                 [w, h],
                 self.film.pattern(),
+                inputs.occlusion_distance,
                 shadows,
+                target.depth_copy.address,
+                target.occlusion.address,
                 dome,
-            );
+            )?;
             self.cull.record(cb, geometry, view);
         }
         self.commands.mark("cull")?;
@@ -438,6 +451,7 @@ impl Renderer {
             (self.raster).draw(cb, formats[COLOR].0, target.area(), geometry, view);
         }
         target.end_rendering(cb);
+        target.copy_out(cb, DEPTH, target.depth_copy.raw);
         self.commands.mark("draw")?;
         laps.lap("draw");
         // This sits between the prepass and shading, which reads the shadows, because pages follow
@@ -445,11 +459,16 @@ impl Renderer {
         if let Some((geometry, view)) = drawn {
             let moving = self.geometry.moved_instances(&moved, &update);
             let commands = &mut self.commands;
-            (self.shadows).record(commands, geometry, view, target, moving.as_deref())?;
+            (self.shadows).record(commands, geometry, view, moving.as_deref())?;
         } else {
             Shadows::skip(&mut self.commands)?;
         }
         laps.lap("shadows");
+        if let Some((_, view)) = drawn {
+            self.occlusion.record(cb, target, view);
+        }
+        self.commands.mark("occlusion")?;
+        laps.lap("occlusion");
         target.resume_rendering(cb);
         if let Some((geometry, view)) = drawn {
             let groups = self.geometry.groups();

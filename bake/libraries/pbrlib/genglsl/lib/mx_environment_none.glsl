@@ -19,5 +19,6 @@ vec3 mx_environment_radiance(vec3 N, vec3 V, vec3 X, vec2 alpha, int distributio
     vec3 FG = mx_ggx_dir_albedo(NdotV, avgAlpha, fd);
     FG = fd.refraction ? vec3(1.0) - FG : FG;
 
-    return dome_radiance(N, L, avgAlpha) * FG;
+    vec3 radiance = dome_radiance(N, L, avgAlpha);
+    return (fd.refraction ? radiance : radiance * reflection_unoccluded(N, L, avgAlpha)) * FG;
 }

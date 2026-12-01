@@ -1,0 +1,78 @@
+#usda 1.0
+(
+    doc = """A white metal floor, of roughness 0.3, meeting a white metal wall, of roughness 0.5, under a constant dome light, as in crease.usda: within occlusion's reach of the crease, each reflects the sky less by the share of its reflection the other hides. Frame 2 draws the camera back."""
+    subLayers = [@settings.usda@]
+    startTimeCode = 1
+    endTimeCode = 2
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Camera "camera"
+{
+    float focalLength = 35
+    float horizontalAperture = 36
+    float verticalAperture = 20.25
+    float2 clippingRange = (0.1, 100)
+    double3 xformOp:translate.timeSamples = {
+        1: (0, 1.6, 0),
+        2: (0, 1.6, 0.8),
+    }
+    float xformOp:rotateX = -18
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+}
+
+def Mesh "floor" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+)
+{
+    rel material:binding = </glossy>
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(-1.6, 0, -3.2), (1.6, 0, -3.2), (1.6, 0, -6.4), (-1.6, 0, -6.4)]
+}
+
+def Mesh "wall" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+)
+{
+    rel material:binding = </satin>
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(-1.6, 0, -6.4), (1.6, 0, -6.4), (1.6, 1.2, -6.4), (-1.6, 1.2, -6.4)]
+}
+
+def DomeLight "dome"
+{
+    float inputs:intensity = 1
+}
+
+def Material "glossy"
+{
+    token outputs:surface.connect = </glossy/surface.outputs:out>
+
+    def Shader "surface"
+    {
+        uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+        color3f inputs:base_color = (1, 1, 1)
+        float inputs:base_metalness = 1
+        float inputs:specular_roughness = 0.3
+        token outputs:out
+    }
+}
+
+def Material "satin"
+{
+    token outputs:surface.connect = </satin/surface.outputs:out>
+
+    def Shader "surface"
+    {
+        uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+        color3f inputs:base_color = (1, 1, 1)
+        float inputs:base_metalness = 1
+        float inputs:specular_roughness = 0.5
+        token outputs:out
+    }
+}

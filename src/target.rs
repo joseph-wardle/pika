@@ -3,6 +3,7 @@
 use ash::vk;
 
 use crate::gpu::{self, Buffer, Memory};
+use crate::occlusion::BYTES_PER_PIXEL;
 
 /// Pika's depth is reversed, 1 at the near plane and 0 at the far plane and beyond, so the
 /// depth buffer is cleared to 0.
@@ -30,6 +31,11 @@ pub struct Target {
     depth_bytes: u64,
     depth_view: vk::ImageView,
     pub color_bytes: u64,
+    /// The depth AOV, copied after the prepass. Screen-space passes keep nothing else per pixel
+    /// until one reads other pixels' normals.
+    pub depth_copy: Buffer,
+    /// Each pixel's slices, from the occlusion pass.
+    pub occlusion: Buffer,
 }
 
 impl Target {
@@ -42,6 +48,11 @@ impl Target {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
+        let pixels = width as u64 * height as u64;
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let usage = storage | vk::BufferUsageFlags::TRANSFER_DST;
+        let depth_copy = Buffer::device_local(device, pixels * 4, usage)?;
+        let occlusion = Buffer::device_local(device, pixels * BYTES_PER_PIXEL, storage)?;
         let mut t = Self {
             device: device.raw.clone(),
             width,
@@ -52,6 +63,8 @@ impl Target {
             depth_bytes: 0,
             depth_view: vk::ImageView::null(),
             color_bytes: formats.first().map_or(0, |f| f.1 as u64),
+            depth_copy,
+            occlusion,
         };
         let read = formats.iter().map(|&(f, bytes)| (f, Some(bytes)));
         for (format, bytes_per_pixel) in read.chain(unread.iter().map(|&f| (f, None))) {
@@ -103,6 +116,8 @@ impl Target {
             device: self.depth_bytes,
             host: 0,
         };
+        memory += self.depth_copy.memory();
+        memory += self.occlusion.memory();
         for a in &self.colors {
             memory.device += a.bytes;
             if let Some(r) = &a.readback {
@@ -178,7 +193,7 @@ impl Target {
     }
 
     /// Records after `end_rendering`. Copies colour attachment `index` row by row into `buffer`, for
-    /// compute passes to read and write before `resume_rendering` or `copy_in`.
+    /// compute and fragment passes to read and write before `resume_rendering` or `copy_in`.
     pub fn copy_out(&self, cb: vk::CommandBuffer, index: usize, buffer: vk::Buffer) {
         let attachment_image = self.colors[index].image;
         let barrier =
@@ -223,7 +238,9 @@ impl Target {
         let copied = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            )
             .dst_access_mask(
                 vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
@@ -463,7 +480,7 @@ impl Drop for Target {
     fn drop(&mut self) {
         let d = &self.device;
         // SAFETY: every handle came from this device or is null, which the destroy calls accept, and
-        // after waiting for idle none is in use. The readback buffers drop with `colors`, after this.
+        // after waiting for idle none is in use. The buffers drop with their fields, after this.
         unsafe {
             let _ = d.device_wait_idle();
             for a in &self.colors {
