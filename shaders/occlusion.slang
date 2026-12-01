@@ -1,4 +1,6 @@
-// The horizon scan over the depth copy, one pixel per thread between the prepass and shading.
+// The horizon scan over the depth copy, one pixel per thread between the prepass and shading. Not
+// ray queries: a structure over deforming, subdivided meshes takes gigabytes, and lone rays are
+// noisy without a denoiser.
 
 #include "view.slang"
 
@@ -68,6 +70,7 @@ Occlusion scan(View *view, uint2 x)
     float3 P = unproject(view, k);
     float3 V = view->eye.w == 0 ? view->eye.xyz : normalize(view->eye.xyz - P);
     o.view = V;
+    // Not the interpolated normal, which darkened a faceted ball's silhouette and facet edges.
     float3 n = cross(nearer(view, int2(x), int2(1, 0), P), nearer(view, int2(x), int2(0, 1), P));
     n = dot(n, n) > 0 ? normalize(n) : V;
     n = dot(n, V) < 0 ? -n : n;
@@ -106,6 +109,8 @@ Occlusion scan(View *view, uint2 x)
                 if (dot(front, front) > distance * distance)
                     continue;
                 float3 away = view->eye.w == 0 ? -view->eye.xyz : normalize(S - view->eye.xyz);
+                // Half the reach thick, so a thin post halos the wall behind it. A sixteenth
+                // fixes the post but opens the gaps between a crease's steps.
                 s.occluded |= sectors(up, horizon, front, front + away * (distance / 2));
             }
         }

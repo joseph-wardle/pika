@@ -31,7 +31,8 @@ pub struct Target {
     depth_bytes: u64,
     depth_view: vk::ImageView,
     pub color_bytes: u64,
-    /// The depth AOV, copied after the prepass.
+    /// The depth AOV, copied after the prepass. Screen-space passes keep nothing else per pixel
+    /// until one reads other pixels' normals.
     pub depth_copy: Buffer,
     /// Each pixel's slices, from the occlusion pass.
     pub occlusion: Buffer,

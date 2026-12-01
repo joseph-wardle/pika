@@ -63,6 +63,7 @@ protected:
         // usdview sends a double, husk a float.
         VtValue sun = VtValue::Cast<float>(delegate->GetRenderSetting(_tokens->sunThreshold));
         frame.sun_threshold = sun.IsEmpty() ? 10.0f : sun.UncheckedGet<float>();
+        // 1.5 matches Karma with bounces on scenes/look/occlusion.usda, standing in for them.
         VtValue distance =
             VtValue::Cast<float>(delegate->GetRenderSetting(_tokens->occlusionDistance));
         frame.occlusion_distance =

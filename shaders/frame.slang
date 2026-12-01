@@ -470,6 +470,7 @@ float unoccluded(float3 N)
     return whole > 0 ? 1 - occluded / whole : 1;
 }
 
+// No multi-bounce fit, which bounced light would count twice.
 float3 mx_environment_irradiance(float3 N)
 {
     return dome_irradiance(N) * unoccluded(N);
