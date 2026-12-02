@@ -26,6 +26,7 @@ mod smooth;
 mod stats;
 mod store;
 mod subdiv;
+mod surfel;
 mod tangent;
 pub mod target;
 mod texture;

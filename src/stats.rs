@@ -89,6 +89,8 @@ pub struct Frame {
     /// Instances, then triangles.
     pub drawn: [u32; 2],
     pub shadow: shadow::Counts,
+    /// Those the reserve holds.
+    pub surfels: u32,
     pub memory: Memory,
 }
 
@@ -99,6 +101,7 @@ pub struct Memory {
     pub targets: gpu::Memory,
     pub materials: gpu::Memory,
     pub shadows: gpu::Memory,
+    pub surfels: gpu::Memory,
     pub vram_used: u64,
     pub vram_budget: u64,
 }
@@ -318,9 +321,15 @@ impl Frame {
             ("target_bytes", m.targets.device),
             ("material_bytes", m.materials.device),
             ("shadow_bytes", m.shadows.device),
+            ("surfel_bytes", m.surfels.device),
             (
                 "host_bytes",
-                m.geometry.host + m.views.host + m.targets.host + m.materials.host + m.shadows.host,
+                m.geometry.host
+                    + m.views.host
+                    + m.targets.host
+                    + m.materials.host
+                    + m.shadows.host
+                    + m.surfels.host,
             ),
             ("vram_used_bytes", m.vram_used),
             ("vram_budget_bytes", m.vram_budget),
@@ -347,6 +356,7 @@ impl Frame {
             [("grid_x", x), ("grid_y", y), ("grid_z", z)].map(|(k, v)| (k.into(), v.into())),
         );
         pairs.push(("grid_cell".into(), f64::from(cell)));
+        pairs.push(("surfels".into(), f64::from(self.surfels)));
         pairs
     }
 }
@@ -455,6 +465,7 @@ mod tests {
                 draws: 9000,
                 triangles: 400_000,
             },
+            surfels: 3_000_000,
             memory: Memory {
                 geometry: gpu::Memory {
                     device: 1 << 30,
@@ -473,6 +484,10 @@ mod tests {
                     device: 64 << 20,
                     host: 8,
                 },
+                surfels: gpu::Memory {
+                    device: 96 << 20,
+                    host: 4,
+                },
                 vram_used: 2_000_000_000,
                 vram_budget: 15_000_000_000,
             },
@@ -487,10 +502,10 @@ mod tests {
              read_bytes 20995200 drawn_instances 1274 drawn_triangles 11550000 drawn_lights 47 sample 3 \
              shadow_pages_held 256 shadow_pages_wanted 300 shadow_pages_drawn 12 shadow_pages_live 5 shadow_draws 9000 \
              shadow_triangles 400000 geometry_bytes 1073741824 view_bytes 40000 target_bytes 14000000 \
-             material_bytes 0 shadow_bytes 67108864 host_bytes 22048592 vram_used_bytes 2000000000 vram_budget_bytes 15000000000 \
+             material_bytes 0 shadow_bytes 67108864 surfel_bytes 100663296 host_bytes 22048596 vram_used_bytes 2000000000 vram_budget_bytes 15000000000 \
              moved_meshes 338 moved_transforms 12 layout 0 draws 1 late 1 call 3 compiled_surfaces 0 baked_textures 2 texture_uploaded_bytes 3145728 pending_materials 1 \
              pending_textures 2 lowered_textures 3 unseen_textures 4 unestimated_textures 5 \
-             blurred_textures 6 grid_x 40 grid_y 40 grid_z 20 grid_cell 0.375\n";
+             blurred_textures 6 grid_x 40 grid_y 40 grid_z 20 grid_cell 0.375 surfels 3000000\n";
         assert_eq!(line("frame", 7, &frame(Some(29.0)).pairs()), expected);
         // A first frame has no period, so its line isn't the reference line with the period zeroed.
         let first = line("frame", 7, &frame(None).pairs());

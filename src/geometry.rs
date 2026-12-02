@@ -506,6 +506,19 @@ impl Geometry {
         Some(self.draws.as_ref().map_or(Vec::new(), |d| d.moved(moved)))
     }
 
+    /// Draws every instance of `meshes`, with `first_instance` an index into the instances.
+    pub fn records_of(&self, meshes: &BTreeSet<u64>) -> Vec<vk::DrawIndexedIndirectCommand> {
+        let Some(t) = self.draws.as_ref().map(|d| &d.tables) else {
+            return Vec::new();
+        };
+        let rows = meshes.iter().filter_map(|id| t.rows.get(id)).flatten();
+        rows.map(|row| vk::DrawIndexedIndirectCommand {
+            instance_count: row.instances.len() as u32,
+            ..t.records[row.record as usize]
+        })
+        .collect()
+    }
+
     pub fn instances(&self) -> impl Iterator<Item = (&Instance, &[f32; 6])> {
         self.draws.iter().flat_map(|d| {
             let t = &d.tables;

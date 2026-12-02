@@ -7,7 +7,7 @@ use ash::vk;
 
 use crate::gpu;
 
-const QUERIES: u32 = 16;
+const QUERIES: u32 = 32;
 
 pub struct Commands {
     // A copy of the owner's device table. The owner outlives this, by field order.

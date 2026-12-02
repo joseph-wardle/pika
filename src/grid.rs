@@ -1,6 +1,6 @@
 //! The probe grid over the static scene.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::draw;
 use crate::link::Links;
@@ -58,15 +58,16 @@ pub fn place(points: &[[f32; 3]]) -> Option<Grid> {
     })
 }
 
-/// The world points of each drawn mesh that has not moved, under no instancer that has.
-pub fn static_points(store: &Store, tags: &[String]) -> Vec<[f32; 3]> {
+/// The meshes the bake sees, with their placements: each mesh that has not moved, under no
+/// instancer that has.
+pub fn statics(store: &Store, tags: &[String]) -> BTreeMap<u64, Vec<[f64; 16]>> {
     let instancers = draw::by_path(store);
     let links = Links::new(store);
-    let mut world = Vec::new();
-    for mesh in store.meshes().values() {
-        let (false, Some(points)) = (mesh.moving, &mesh.points) else {
+    let mut statics = BTreeMap::new();
+    for (&id, mesh) in store.meshes() {
+        if mesh.moving {
             continue;
-        };
+        }
         // Drawing warns of a broken instancer.
         let Ok(placements) = draw::placements(&instancers, &links, mesh, tags) else {
             continue;
@@ -77,7 +78,19 @@ pub fn static_points(store: &Store, tags: &[String]) -> Vec<[f32; 3]> {
         ) {
             continue;
         }
-        for (m, _) in &placements {
+        statics.insert(id, placements.into_iter().map(|(m, _)| m).collect());
+    }
+    statics
+}
+
+/// The world points of `statics`.
+pub fn points(store: &Store, statics: &BTreeMap<u64, Vec<[f64; 16]>>) -> Vec<[f32; 3]> {
+    let mut world = Vec::new();
+    for (id, placements) in statics {
+        let Some(points) = &store.meshes()[id].points else {
+            continue;
+        };
+        for m in placements {
             // Row vectors, with the translation in the last row.
             let moved = |p: &[f32; 3]| {
                 std::array::from_fn(|j| {
@@ -168,15 +181,15 @@ mod tests {
             indices: vec![0, 1],
         };
         mesh("/instanced", Some(instancing));
-        let mut points = static_points(&store, &[]);
-        points.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        let mut world = points(&store, &statics(&store, &[]));
+        world.sort_by(|a, b| a[1].total_cmp(&b[1]));
         let expected = [[11.0, 2.0, 3.0], [11.0, 2.0, 3.0], [11.0, 102.0, 3.0]];
-        assert_eq!(points, expected);
+        assert_eq!(world, expected);
 
         // Control: once each has moved, neither gives any.
         store.set_transform(lone, shifted(20.0)).unwrap();
         store.set_instance_primvars(i, spread(200.0)).unwrap();
-        assert!(static_points(&store, &[]).is_empty());
+        assert!(points(&store, &statics(&store, &[])).is_empty());
     }
 
     #[test]

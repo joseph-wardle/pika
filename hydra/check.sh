@@ -228,9 +228,12 @@ first=${fixtures[0]}
 
 DISPLAY=:$(cat "$OUT/display") "$PYTHON" "$ROOT/hydra/engine.py" "$ROOT/hydra/scenes/cube.usda" \
     "$ROOT/hydra/scenes/painted.usda" "$ROOT/hydra/scenes/mipped.usda" "$ROOT/hydra/scenes/penumbra.usda" \
-    "$ROOT/hydra/scenes/trough.usda" >"$OUT/engine.log" 2>&1 ||
-    fail "the host does not see Pika's stats, a session recompiles cached shaders, a pending material is not clay or as it was, a cap change in session differs from a fresh session, a soft shadow does not accumulate or occlusion's noise does not settle (see $OUT/engine.log)"
+    "$ROOT/hydra/scenes/trough.usda" "$ROOT/hydra/scenes/floor.usda" "$ROOT/hydra/scenes/floors.usda" \
+    >"$OUT/engine.log" 2>&1 ||
+    fail "the host does not see Pika's stats, a session recompiles cached shaders, a pending material is not clay or as it was, a cap change in session differs from a fresh session, a soft shadow does not accumulate, occlusion's noise does not settle or surfels are miscounted (see $OUT/engine.log)"
 clean engine "$OUT/engine.log"
+[ "$(grep -c "^pika: warning: the static scene takes 5120000 surfels .*(warned once)$" "$OUT/engine.log")" = 1 ] ||
+    fail "engine: the stacked floors' coarser surfels were not warned of once, with all 200 floors counted (see $OUT/engine.log)"
 grep -q "^pika: warning: texture .*mips.exr.*cannot read its levels.*; held at 2×2 until the memory budget grows or the textures change$" "$OUT/engine.log" ||
     fail "engine: the raise whose read failed was not warned of (see $OUT/engine.log)"
 DISPLAY=:$(cat "$OUT/display") "$PYTHON" "$ROOT/hydra/film.py" "$ROOT/hydra/scenes/panned.usda" "$ROOT/hydra/scenes/penumbra.usda" \

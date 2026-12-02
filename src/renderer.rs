@@ -23,6 +23,7 @@ use crate::shader;
 use crate::shadow::Shadows;
 use crate::stats::{self, Stats};
 use crate::store::{Moved, Store};
+use crate::surfel::Surfels;
 use crate::target::Target;
 use crate::transform::Camera;
 use crate::view::View;
@@ -159,6 +160,7 @@ pub struct Renderer {
     dome: Dome,
     film: Film,
     occlusion: Occlusion,
+    surfels: Surfels,
     geometry: Geometry,
     grid: Option<Grid>,
     device: gpu::Device<'static>,
@@ -267,6 +269,7 @@ impl Renderer {
                 dome,
                 sky,
                 occlusion,
+                surfel,
             ],
             compiled,
         ) = shader::builtins([
@@ -280,6 +283,7 @@ impl Renderer {
             "dome",
             "sky",
             "occlusion",
+            "surfel",
         ])?;
         stats.compiled_shaders = compiled;
         let bake = Bake::new()?;
@@ -296,6 +300,7 @@ impl Renderer {
             dome: Dome::new(&device, &dome.spirv, &sky.spirv, bake)?,
             film: Film::new(&device, &film.spirv)?,
             occlusion: Occlusion::new(&device, &occlusion.spirv)?,
+            surfels: Surfels::new(&device, &surfel.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
             grid: None,
             device,
@@ -349,7 +354,8 @@ impl Renderer {
         let placed = self.placed.as_ref();
         let unchanged = moved == Moved::default()
             && placed == Some(&(buffers, inputs.clone()))
-            && self.shade.settled();
+            && self.shade.settled()
+            && self.surfels.settled();
         if unchanged && self.film.converged() {
             return Ok(true);
         }
@@ -359,8 +365,9 @@ impl Renderer {
         let start = Instant::now();
         let mut laps = stats::Laps::start();
         if moved.statics {
-            let points = grid::static_points(&self.store, &inputs.render_tags);
-            self.grid = grid::place(&points);
+            let statics = grid::statics(&self.store, &inputs.render_tags);
+            self.grid = grid::place(&grid::points(&self.store, &statics));
+            (self.surfels).restart(self.grid, statics.into_keys().collect());
         }
         laps.lap("grid");
         self.shadows.reserve(&self.device, inputs.shadow_pool)?;
@@ -387,6 +394,10 @@ impl Renderer {
             &mut self.commands,
         )?;
         laps.lap("geometry");
+        let addresses = self.geometry.addresses();
+        (self.surfels).capture(&self.device, cb, &self.geometry, addresses.as_ref())?;
+        self.commands.mark("surfels")?;
+        laps.lap("surfels");
         let footprints = (self.geometry).footprints(&camera.view_projection, [w, h]);
         laps.lap("need");
         let shading = (self.shade).update(
@@ -409,7 +420,6 @@ impl Renderer {
         // With no frame before, nothing has moved.
         let previous_view_projection =
             (self.film.previous_view_projection()).unwrap_or(unjittered.view_projection);
-        let addresses = self.geometry.addresses();
         let (dome, sun) =
             (self.dome).update(&self.device, &self.store, cb, inputs.sun_threshold)?;
         if inputs.dome_light_camera_visibility {
@@ -554,7 +564,7 @@ impl Renderer {
             return Ok(false);
         }
         self.collect(pending, &buffers, &mut aovs)?;
-        Ok(self.shade.settled() && self.film.converged())
+        Ok(self.shade.settled() && self.film.converged() && self.surfels.settled())
     }
 
     /// Places the pending frame, but only if `aovs` are the buffers it was drawn for.
@@ -566,6 +576,7 @@ impl Renderer {
     ) -> Result<(), String> {
         let target = (self.target.as_mut()).ok_or("a frame is pending without its target")?;
         let times = self.commands.wait()?;
+        self.surfels.read();
         let drawn = match (&mut self.view, pending.culled) {
             (Some(view), true) => view.drawn(),
             _ => [0; 2],
@@ -612,6 +623,7 @@ impl Renderer {
             targets,
             materials: self.shade.memory(),
             shadows: self.shadows.memory(),
+            surfels: self.surfels.memory(),
             vram_used,
             vram_budget,
         };
@@ -624,6 +636,7 @@ impl Renderer {
             read_bytes,
             drawn,
             shadow,
+            surfels: self.surfels.held,
             memory,
         })?;
         self.placed = fits.then_some((pending.buffers, pending.inputs));

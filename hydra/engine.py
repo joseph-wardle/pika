@@ -1,6 +1,7 @@
 """Checks what a host sees of Pika through UsdImagingGL
 
-    python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda>
+    python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
+        <floor.usda> <floors.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -22,6 +23,9 @@ SIZE = 64
 PATIENCE = 60
 # src/film.rs SAMPLES.
 SAMPLES = 64
+# src/surfel.rs PER_CELL and RESERVE.
+PER_CELL = 4
+RESERVE = 1 << 22
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
 # 8-bit levels.
 ROUGHNESS = 0.45
@@ -222,7 +226,31 @@ def cached(path, fbo):
     print(f"engine: a fresh cache compiled {counts[0]} shaders, a second session 0, a cut one 1")
 
 
-def main(clay, painted, mipped, penumbra, trough):
+def surfels(path, fbo):
+    """The surfels held and their spacing uncoarsened, once a fresh session converges."""
+    engine, stage, params = scene(path)
+    converge(engine, stage, params, fbo)
+    stats = engine.GetRenderStats()
+    return stats["surfels"], stats["grid_cell"] / PER_CELL
+
+
+def captures(floor, floors, fbo):
+    """A unit floor takes one surfel per square of the spacing, and a stack of floors that would
+    overflow the reserve is captured coarser to fit it."""
+    held, spacing = surfels(floor, fbo)
+    expected = 1 / spacing**2
+    if abs(held / expected - 1) > 0.01:
+        sys.exit(f"engine: the unit floor took {held} surfels, not {expected:.0f}")
+    print(f"engine: the unit floor took {held} surfels, {expected:.0f} expected")
+    held, spacing = surfels(floors, fbo)
+    if 200 / spacing**2 <= RESERVE:
+        sys.exit(f"engine: the control failed: 200 floors at {spacing} fit the reserve")
+    if not RESERVE / 2 < held <= RESERVE:
+        sys.exit(f"engine: the stacked floors took {held} surfels, not over half the reserve of {RESERVE}")
+    print(f"engine: the stacked floors would take {200 / spacing**2:.0f} surfels, and took {held}")
+
+
+def main(clay, painted, mipped, penumbra, trough, floor, floors):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -310,9 +338,10 @@ def main(clay, painted, mipped, penumbra, trough):
     print(f"engine: the cap changed to 4 released the held raise in {frames} frames")
     accumulates(penumbra, fbo)
     settles(trough, fbo)
+    captures(floor, floors, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 6:
+    if len(sys.argv) != 8:
         sys.exit(__doc__)
     main(*sys.argv[1:])
