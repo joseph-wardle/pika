@@ -10,6 +10,7 @@ mod draw;
 mod film;
 mod geometry;
 pub mod gpu;
+mod grid;
 mod json;
 mod light;
 mod link;

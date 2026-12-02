@@ -1,5 +1,6 @@
 //! One record per Hydra sync and per rendered frame, written as `key value` pairs. A key ending
-//! in `_ms` is in milliseconds with three decimals, and every other value is a whole count.
+//! in `_ms` is in milliseconds, `grid_cell` is in scene units, both with three decimals, and every
+//! other value is a whole count.
 
 use std::fs::File;
 use std::io::Write;
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::commands::Times;
 use crate::geometry::Update;
 use crate::gpu;
+use crate::grid::Grid;
 use crate::shade;
 use crate::shadow;
 use crate::store::{Census, Stats as Pulled};
@@ -49,6 +51,7 @@ pub struct Recorded {
     pub moved: usize,
     /// Meshes whose transform moved.
     pub transforms: usize,
+    pub grid: Option<Grid>,
     /// Placed one call later than it was drawn.
     pub late: bool,
     /// The host's render call it was drawn in, counted from 1.
@@ -338,6 +341,12 @@ impl Frame {
             ("blurred_textures", s.needs.blurred as u64),
         ];
         pairs.extend(counts.map(|(k, v)| (k.to_string(), v as f64)));
+        // Every frame has the same keys, so no grid writes zeros.
+        let ([x, y, z], cell) = r.grid.map_or(([0; 3], 0.0), |g| (g.cells, g.cell));
+        pairs.extend(
+            [("grid_x", x), ("grid_y", y), ("grid_z", z)].map(|(k, v)| (k.into(), v.into())),
+        );
+        pairs.push(("grid_cell".into(), f64::from(cell)));
         pairs
     }
 }
@@ -345,7 +354,7 @@ impl Frame {
 fn line(kind: &str, index: usize, pairs: &[(String, f64)]) -> String {
     let mut text = format!("{kind} {index}");
     for (key, value) in pairs {
-        match key.ends_with("_ms") {
+        match key.ends_with("_ms") || key == "grid_cell" {
             true => text += &format!(" {key} {value:.3}"),
             false => text += &format!(" {key} {value:.0}"),
         }
@@ -418,6 +427,11 @@ mod tests {
                 lights: 47,
                 moved: 338,
                 transforms: 12,
+                grid: Some(Grid {
+                    origin: [0.0; 3],
+                    cell: 0.375,
+                    cells: [40, 40, 20],
+                }),
                 late: true,
                 call: 3,
             },
@@ -476,7 +490,7 @@ mod tests {
              material_bytes 0 shadow_bytes 67108864 host_bytes 22048592 vram_used_bytes 2000000000 vram_budget_bytes 15000000000 \
              moved_meshes 338 moved_transforms 12 layout 0 draws 1 late 1 call 3 compiled_surfaces 0 baked_textures 2 texture_uploaded_bytes 3145728 pending_materials 1 \
              pending_textures 2 lowered_textures 3 unseen_textures 4 unestimated_textures 5 \
-             blurred_textures 6\n";
+             blurred_textures 6 grid_x 40 grid_y 40 grid_z 20 grid_cell 0.375\n";
         assert_eq!(line("frame", 7, &frame(Some(29.0)).pairs()), expected);
         // A first frame has no period, so its line isn't the reference line with the period zeroed.
         let first = line("frame", 7, &frame(None).pairs());

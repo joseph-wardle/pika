@@ -14,6 +14,7 @@ use crate::dome::Dome;
 use crate::film::Film;
 use crate::geometry::Geometry;
 use crate::gpu;
+use crate::grid::{self, Grid};
 use crate::light::{self, Tiles};
 use crate::occlusion::Occlusion;
 use crate::raster::{self, Raster};
@@ -159,6 +160,7 @@ pub struct Renderer {
     film: Film,
     occlusion: Occlusion,
     geometry: Geometry,
+    grid: Option<Grid>,
     device: gpu::Device<'static>,
     pub device_name: String,
     /// `PIKA_STORE_DUMP`, for the fixture checks. Writing it changes nothing about rendering.
@@ -295,6 +297,7 @@ impl Renderer {
             film: Film::new(&device, &film.spirv)?,
             occlusion: Occlusion::new(&device, &occlusion.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
+            grid: None,
             device,
             device_name,
             dump,
@@ -355,6 +358,11 @@ impl Renderer {
 
         let start = Instant::now();
         let mut laps = stats::Laps::start();
+        if moved.statics {
+            let points = grid::static_points(&self.store, &inputs.render_tags);
+            self.grid = grid::place(&points);
+        }
+        laps.lap("grid");
         self.shadows.reserve(&self.device, inputs.shadow_pool)?;
         let target = match &mut self.target {
             Some(t) if t.fits(&formats, w, h) => t,
@@ -536,6 +544,7 @@ impl Renderer {
                 lights: lights.len(),
                 moved: moved.points.len(),
                 transforms: moved.transforms.len(),
+                grid: self.grid,
                 late,
                 call: self.stats.calls,
             },
