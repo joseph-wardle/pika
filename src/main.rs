@@ -1,7 +1,7 @@
 //! `pika` checks that this machine can run the renderer. It exits with 0 only if the
-//! first-frame check matched, its shifted control failed by the predicted count, and validation
-//! reported nothing. The renderer itself is the library, and a host's frame starts at
-//! `pika_render` in `src/abi.rs`.
+//! first-frame check matched, its shifted control failed by the predicted count, the surfel lists
+//! linked planes in order, and validation reported nothing. The renderer itself is the library,
+//! and a host's frame starts at `pika_render` in `src/abi.rs`.
 
 mod check;
 
@@ -50,7 +50,7 @@ fn run() -> Result<(), String> {
         "opened [{index}] {}, queue family {}",
         instance.devices[index].name, device.queue_family
     );
-    let ([shader], _) = shader::builtins(["check"])?;
+    let ([shader, lists], _) = shader::builtins(["check", "lists"])?;
     println!(
         "slangc {}: check.slang is {} SPIR-V words",
         shader.slangc_version,
@@ -67,6 +67,8 @@ fn run() -> Result<(), String> {
         check::SHIFTED_MISMATCHES
     );
 
+    let listed_in_order = check::lists(&device, &lists)?;
+
     // Read the count after the device is destroyed, because vkDestroyDevice reports leaks.
     drop(offscreen);
     drop(device);
@@ -77,6 +79,9 @@ fn run() -> Result<(), String> {
     }
     if drawn != 0 || shifted != check::SHIFTED_MISMATCHES {
         return Err("the first-frame check failed (counts above)".into());
+    }
+    if !listed_in_order {
+        return Err("the surfel lists check failed (counts above)".into());
     }
     Ok(())
 }

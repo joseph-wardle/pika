@@ -1,5 +1,6 @@
 //! The surfels: points on the static meshes, captured for the bake into a reserve held for the
-//! session, as the shadow pool is, so textures never see the bake come and go.
+//! session, as the shadow pool is, so textures never see the bake come and go. Lists along a
+//! direction link each to its neighbours along it.
 
 use std::collections::BTreeSet;
 
@@ -302,4 +303,170 @@ impl Drop for Surfels {
             self.device.destroy_pipeline_layout(self.layout, None);
         }
     }
+}
+
+/// Lists across the square at most, so the starts take 16 MB.
+const ACROSS: u32 = 2048;
+/// A link with no neighbour that way.
+pub const NONE: u32 = u32::MAX;
+
+/// Must match `Push` in `shaders/lists.slang`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ListPush {
+    direction: [f32; 3],
+    pixel: f32,
+    across: [f32; 3],
+    side: u32,
+    up: [f32; 3],
+    first: u32,
+    low: [f32; 2],
+    count: u32,
+    stride: u32,
+    surfels: vk::DeviceAddress,
+    counts: vk::DeviceAddress,
+    starts: vk::DeviceAddress,
+    slots: vk::DeviceAddress,
+    members: vk::DeviceAddress,
+    links: vk::DeviceAddress,
+}
+
+/// A direction to list surfels along, over the box they lie in.
+pub struct Along {
+    /// Unit length.
+    pub direction: [f32; 3],
+    pub low: [f32; 3],
+    pub high: [f32; 3],
+    pub spacing: f32,
+}
+
+/// The surfels sorted into lists along a direction, each linked to its neighbours along it.
+pub struct Lists {
+    // A copy of the owner's device table. The owner's device outlives this, by field order.
+    device: ash::Device,
+    count: gpu::Compute,
+    scan: gpu::Compute,
+    fill: gpu::Compute,
+    link: gpu::Compute,
+    starts: Buffer,
+    slots: Buffer,
+    members: Buffer,
+    /// Each surfel's neighbours before and after it, or `NONE`.
+    pub links: Buffer,
+}
+
+impl Lists {
+    pub fn new(device: &gpu::Device, spirv: &[u32]) -> Result<Self, String> {
+        let compute = |name| gpu::Compute::new(device, spirv, name, size_of::<ListPush>());
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let per_surfel = |bytes: u64| Buffer::device_local(device, RESERVE as u64 * bytes, storage);
+        let starts = (ACROSS * ACROSS + 1) as u64 * 4;
+        let copied = storage | vk::BufferUsageFlags::TRANSFER_SRC;
+        Ok(Self {
+            device: device.raw.clone(),
+            count: compute(c"count")?,
+            scan: compute(c"scan")?,
+            fill: compute(c"fill")?,
+            link: compute(c"link")?,
+            starts: Buffer::device_local(
+                device,
+                starts,
+                storage | vk::BufferUsageFlags::TRANSFER_DST,
+            )?,
+            slots: per_surfel(4)?,
+            members: per_surfel(4)?,
+            links: Buffer::device_local(device, RESERVE as u64 * 8, copied)?,
+        })
+    }
+
+    /// Records the lists of the first `held` surfels at `surfels`, at most `RESERVE`, outside a
+    /// render pass. The caller orders reads of `links` after.
+    pub fn record(
+        &self,
+        cb: vk::CommandBuffer,
+        surfels: vk::DeviceAddress,
+        held: u32,
+        along: &Along,
+    ) {
+        let d = along.direction;
+        // Any axis far from the direction.
+        let axis = match d.map(f32::abs) {
+            [x, y, z] if x <= y && x <= z => [1.0, 0.0, 0.0],
+            [_, y, z] if y <= z => [0.0, 1.0, 0.0],
+            _ => [0.0, 0.0, 1.0],
+        };
+        let across = normalize(cross(d, axis));
+        let up = cross(d, across);
+        let centre: [f32; 3] = std::array::from_fn(|a| (along.low[a] + along.high[a]) / 2.0);
+        let half: [f32; 3] = std::array::from_fn(|a| (along.high[a] - along.low[a]) / 2.0);
+        let radius = dot(half, half).sqrt();
+        // Neighbours on a slope through three corners of a cube are a face diagonal apart, so a
+        // list this wide holds one of every surface it crosses.
+        let pixel = f32::max(along.spacing * 1.415, 2.0 * radius / ACROSS as f32);
+        let side = ((2.0 * radius / pixel).ceil() as u32).clamp(1, ACROSS);
+        let push = |first, count, stride| ListPush {
+            direction: d,
+            pixel,
+            across,
+            side,
+            up,
+            first,
+            low: [dot(centre, across) - radius, dot(centre, up) - radius],
+            count,
+            stride,
+            surfels,
+            counts: self.starts.address,
+            starts: self.starts.address,
+            slots: self.slots.address,
+            members: self.members.address,
+            links: self.links.address,
+        };
+        let surfels = 0..held;
+        // One group.
+        let lanes = 0..64;
+        let written = [vk::MemoryBarrier2::default()
+            .src_stage_mask(
+                vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
+            .src_access_mask(
+                vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            )
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            )];
+        let barrier = || {
+            let info = vk::DependencyInfo::default().memory_barriers(&written);
+            // SAFETY: the command buffer is recording outside a render pass.
+            unsafe { self.device.cmd_pipeline_barrier2(cb, &info) };
+        };
+        let starts = (side * side + 1) as u64 * 4;
+        // SAFETY: recording outside a render pass, into this device's buffer, which holds `starts`.
+        unsafe { (self.device).cmd_fill_buffer(cb, self.starts.raw, 0, starts, 0) };
+        barrier();
+        self.count.record(cb, std::slice::from_ref(&surfels), push);
+        barrier();
+        self.scan.record(cb, &[lanes], push);
+        barrier();
+        self.fill.record(cb, std::slice::from_ref(&surfels), push);
+        barrier();
+        self.link.record(cb, &[surfels], push);
+    }
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let length = dot(a, a).sqrt();
+    a.map(|v| v / length)
 }

@@ -3,6 +3,9 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RENDERS=8
+# Before a host's libraries shadow the shell's.
+device=0
+(cd "$ROOT" && cargo run --locked --release --quiet) >"$ROOT/target/device.log" 2>&1 || device=1
 if [ -n "${HFS:-}" ]; then
     BAKE_HFS=${BAKE_HFS:-$HFS}
     OUT=$ROOT/target/hydra/check/$(basename "$HFS")
@@ -40,6 +43,7 @@ fail() {
     echo "FAIL: $*"
     failed=1
 }
+[ "$device" = 0 ] || fail "the device check failed (see $ROOT/target/device.log)"
 
 clean() {
     grep -q "^pika: rendering on .*validation on (sync)" "$2" ||
