@@ -29,9 +29,9 @@ PER_CELL = 4
 RESERVE = 1 << 22
 # Of the lidless box's mean visibility, for the lists' width and the few directions.
 OPENING = 0.05
-# The partitions' layers of probes, of the 40 cubed: the one past the single wall each moves 0.4
-# of a cell, and the enclosed one's moves don't count.
-LAYER = 40 * 40
+# The partitions' layers of probes, of the 40 cubed, within the box: the one past the single wall
+# each moves 0.4 of a cell, and the enclosed one's moves don't count.
+LAYER = 38 * 38
 MOVED = LAYER * 0.4
 MOVING = 0.01
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
@@ -258,15 +258,33 @@ def captures(floor, floors, fbo):
     print(f"engine: the stacked floors would take {200 / spacing**2:.0f} surfels, and took {held}")
 
 
-def opening(x, y, z):
-    """The fraction of the sphere the unit box's top, y = 1, fills seen from inside."""
-    h = 1 - y
+def face(p, axis, at):
+    """The fraction of the sphere a face of the unit box, on the plane p[axis] = at, fills."""
+    h = abs(p[axis] - at)
+    x, z = (p[a] for a in range(3) if a != axis)
 
     def corner(a, b):
         return math.atan(a * b / (h * math.sqrt(a * a + b * b + h * h)))
 
     x0, x1, z0, z1 = -x, 1 - x, -z, 1 - z
     return (corner(x1, z1) - corner(x0, z1) - corner(x1, z0) + corner(x0, z0)) / (4 * math.pi)
+
+
+def seen(p, lidded):
+    """The sky a point sees past the unit box, whose top, y = 1, is open unless `lidded`."""
+    if all(0 < v < 1 for v in p):
+        return 0 if lidded else face(p, 1, 1)
+    # Outside, the faces turned toward the point make the box's outline, the open top's too.
+    hidden = sum(face(p, axis, at) for axis in range(3) for at in (0, 1)
+                 if (p[axis] - at) * (at - 0.5) > 0)
+    return 1 - hidden
+
+
+def sky(stats, cells, cell, lidded):
+    """The probes' mean sky visibility, and the expected, with the grid a cell past the box."""
+    centres = [[(1 - n * cell) / 2 + (i + 0.5) * cell for i in range(n)] for n in cells]
+    expected = sum(seen((x, y, z), lidded) for x in centres[0] for y in centres[1] for z in centres[2])
+    return stats["sky_visibility"], expected / (cells[0] * cells[1] * cells[2])
 
 
 def probes(path, fbo):
@@ -278,13 +296,14 @@ def probes(path, fbo):
 
 
 def sees(box, lidless, partitions, fbo):
-    """A closed box's probes see no sky, and an open box's see the opening's solid angle. Walls
-    across the closed box enclose a layer of probes and move another out, where the box alone
-    neither encloses nor moves any."""
+    """The probes inside a closed box see no sky, and those inside an open box the opening's solid
+    angle, while those a cell outside see past the box. Walls across the closed box enclose a layer
+    of probes and move another out, where the box alone neither encloses nor moves any."""
     stats, cells, cell = probes(box, fbo)
-    if stats["sky_visibility"] != 0:
-        sys.exit(f"engine: the closed box's probes see {stats['sky_visibility']} of the sky, not none")
-    print(f"engine: the closed box's {cells} probes see none of the sky")
+    visibility, expected = sky(stats, cells, cell, True)
+    if abs(visibility / expected - 1) > OPENING:
+        sys.exit(f"engine: the closed box's probes see {visibility} of the sky, not {expected:.3f}")
+    print(f"engine: the closed box's {cells} probes see {visibility} of the sky, {expected:.3f} expected")
     invalid, moves = stats["invalid_probes"], stats["probe_moves"]
     if invalid != 0 or moves >= 1:
         sys.exit(f"engine: the closed box has {invalid} invalid probes and moved them {moves} cells")
@@ -296,11 +315,7 @@ def sees(box, lidless, partitions, fbo):
                  f"and moved them {moves} cells, not {MOVED:.0f}")
     print(f"engine: the walls left {invalid} probes invalid and moved them {moves} cells, "
           f"{MOVED:.0f} expected")
-    stats, cells, cell = probes(lidless, fbo)
-    visibility = stats["sky_visibility"]
-    centres = [[(i + 0.5) * cell for i in range(n)] for n in cells]
-    expected = sum(opening(x, y, z) for x in centres[0] for y in centres[1] for z in centres[2])
-    expected /= cells[0] * cells[1] * cells[2]
+    visibility, expected = sky(*probes(lidless, fbo), False)
     if abs(visibility / expected - 1) > OPENING:
         sys.exit(f"engine: the lidless box's probes see {visibility} of the sky, not {expected:.3f}")
     print(f"engine: the lidless box's probes see {visibility} of the sky, {expected:.3f} expected")

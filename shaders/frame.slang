@@ -406,12 +406,14 @@ float visibility(uint light_index, float3 P)
     return soft(s, q, end, nq, w, u.z);
 }
 
-// Set in load_slices(), which bake/generate.cpp calls before the light loop.
+// Set in load_surface(), which bake/generate.cpp calls before the light loop.
+static float3 surface;
 static float3 slice_view;
 static Slice slices[SLICES];
 
-void load_slices(float3 P)
+void load_surface(float3 P)
 {
+    surface = P;
     uint2 x = min(uint2(pixel_at(P)), view->extent - 1);
     Occlusion o = view->occlusion[x.y * view->extent.x + x.x];
     slice_view = o.view;
@@ -470,16 +472,56 @@ float unoccluded(float3 N)
     return whole > 0 ? 1 - occluded / whole : 1;
 }
 
+// The probes' L1 sky visibility at the surface, from the 8 around it, each by its trilinear weight
+// and DDGI's wrap toward N, skipping invalid ones. Unseen before a bake or with none valid near.
+float4 sky_visibility(float3 N)
+{
+    Probes g = view->probes;
+    if (g.cells.x == 0)
+        return float4(1, 0, 0, 0);
+    // Half a cell off the face toward the eye, as EEVEE's normal bias, so probes behind drop out.
+    float3 n = dot(shadow_normal, slice_view) < 0 ? -shadow_normal : shadow_normal;
+    float3 x = surface + g.cell / 2 * n;
+    float3 c = (x - g.origin) / g.cell - 0.5;
+    // Clamped, so a surface past the grid takes its edge.
+    int3 low = clamp(int3(floor(c)), 0, int3(g.cells) - 2);
+    float3 f = saturate(c - low);
+    float4 sum = 0;
+    float total = 0;
+    for (uint i = 0; i < 8; i++)
+    {
+        uint3 o = uint3(i, i >> 1, i >> 2) & 1;
+        uint3 q = uint3(low) + o;
+        uint p = (q.z * g.cells.y + q.y) * g.cells.x + q.x;
+        float4 point = g.points[p];
+        float3 t = select(o == 1, f, 1 - f);
+        float3 to = point.xyz - x;
+        float facing = length(to) > 0 ? (dot(normalize(to), N) + 1) / 2 : 1;
+        float w = t.x * t.y * t.z * point.w * (facing * facing);
+        uint2 h = g.probes[p];
+        sum += w * float4(unpackHalf2x16ToFloat(h.x), unpackHalf2x16ToFloat(h.y));
+        total += w;
+    }
+    return total > 0 ? sum / total : float4(1, 0, 0, 0);
+}
+
+// Over the cosine lobe about N, for L1 2/3 of the linear term.
+float lobe_visibility(float4 v, float3 N)
+{
+    return saturate(v.x + 2.0 / 3 * dot(v.yzw, N));
+}
+
 // No multi-bounce fit, which bounced light would count twice.
 float3 mx_environment_irradiance(float3 N)
 {
-    return dome_irradiance(N) * unoccluded(N);
+    return dome_irradiance(N) * min(unoccluded(N), lobe_visibility(sky_visibility(N), N));
 }
 
 // The open share of a reflection along L: a cosine lobe w either side in each slice, w fitted to
 // a GGX ray cast, counted only within the sectors, as a slice across a floor's reflection holds
 // it past the floor's horizon. It skips the sector beside each horizon: along a faceted ball's
-// edges the depth normal is a few degrees off. Faded as dome_radiance fades.
+// edges the depth normal is a few degrees off. Faded as dome_radiance fades, then capped by the
+// probes' mean visibility, as EEVEE scales its world reflection by the local mean light.
 float reflection_unoccluded(float3 N, float3 L, float alpha)
 {
     float w = min(4 * atan(alpha), 3.1415927 / 2);
@@ -499,5 +541,7 @@ float reflection_unoccluded(float3 N, float3 L, float alpha)
         occluded += l * hidden(s, s.occluded & ~(1u | 1u << (SECTORS - 1)), n, x, y);
     }
     float open = whole > 0 ? 1 - occluded / whole : 1;
-    return lerp(open, unoccluded(N), matte(alpha));
+    float4 v = sky_visibility(N);
+    float seen = lerp(saturate(v.x), lobe_visibility(v, N), matte(alpha));
+    return min(lerp(open, unoccluded(N), matte(alpha)), seen);
 }

@@ -168,6 +168,8 @@ pub struct Renderer {
     pub device_name: String,
     /// `PIKA_STORE_DUMP`, for the fixture checks. Writing it changes nothing about rendering.
     dump: Option<(String, File)>,
+    /// `PIKA_PROBES`, each bake's probes, for the image checks.
+    probe_dump: Option<(String, File)>,
     syncs: usize,
     /// The frame the last call submitted, when it left placing it to this call.
     pending: Option<Pending>,
@@ -256,6 +258,7 @@ impl Renderer {
         };
         let device_name = format!("{}, validation {validation}", instance.devices[index].name);
         let dump = output("PIKA_STORE_DUMP")?;
+        let probe_dump = output("PIKA_PROBES")?;
         let mut stats = Stats::new(&device_name)?;
         let device = instance.open(index)?;
         let (
@@ -312,6 +315,7 @@ impl Renderer {
             device,
             device_name,
             dump,
+            probe_dump,
             syncs: 0,
             pending: None,
             placed: None,
@@ -480,6 +484,7 @@ impl Renderer {
                 target.depth_copy.address,
                 target.occlusion.address,
                 dome,
+                self.probes.constants(),
             )?;
             self.cull.record(cb, geometry, view);
         }
@@ -587,7 +592,10 @@ impl Renderer {
         let target = (self.target.as_mut()).ok_or("a frame is pending without its target")?;
         let times = self.commands.wait()?;
         self.surfels.read();
-        self.probes.read();
+        if let (true, Some((path, file))) = (self.probes.read(), &mut self.probe_dump) {
+            file.write_all(self.probes.text().as_bytes())
+                .map_err(|e| format!("cannot write PIKA_PROBES file {path}: {e}"))?;
+        }
         let drawn = match (&mut self.view, pending.culled) {
             (Some(view), true) => view.drawn(),
             _ => [0; 2],

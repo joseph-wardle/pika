@@ -27,8 +27,8 @@ pub struct Grid {
 
 /// Fits the most cells that `PROBES` allows over the 1st to 99th percentile of the points on each
 /// axis, so a lone mesh far off, such as a backdrop kilometres wide, falls outside and reads as
-/// sky. Each axis has two cells at least, so no layer of probes lies in a flat scene's plane.
-/// `None` when the points span nothing.
+/// sky. A cell more each side gives every surface probes outside it, and a flat scene two layers,
+/// neither in its plane. `None` when the points span nothing.
 pub fn place(points: &[[f32; 3]]) -> Option<Grid> {
     let last = points.len().checked_sub(1)?;
     let mut lo = [0.0; 3];
@@ -45,7 +45,7 @@ pub fn place(points: &[[f32; 3]]) -> Option<Grid> {
     if longest.is_nan() || longest <= 0.0 {
         return None;
     }
-    let cells = |cell: f32| extent.map(|e| ((e / cell).ceil() as u32).max(2));
+    let cells = |cell: f32| extent.map(|e| (e / cell).ceil() as u32 + 2);
     let fits = |cell| cells(cell).iter().map(|&n| u64::from(n)).product::<u64>() <= PROBES;
     // The smallest cell that fits, between one that may not and one that does.
     let (mut small, mut large) = (longest / PROBES as f32, longest);
@@ -129,11 +129,49 @@ struct Push {
     probes: vk::DeviceAddress,
 }
 
+/// Must match `Probes` in `shaders/view.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Constants {
+    origin: [f32; 3],
+    cell: f32,
+    cells: [u32; 3],
+    padding: u32,
+    points: vk::DeviceAddress,
+    probes: vk::DeviceAddress,
+}
+
 /// `Sums` in `shaders/probe.slang`.
 const SUMS: u64 = 48;
 
 /// The steps a cell that `shaders/probe.slang` counts a probe's pushes in.
 const MOVE_STEPS: f32 = 65536.0;
+
+/// A probe's sums as `move` and `store` in `shaders/probe.slang` take them.
+struct Summed {
+    l1: [f32; 4],
+    moved: [f32; 3],
+    valid: bool,
+}
+
+fn summed(read: &[u8], grid: Grid) -> impl Iterator<Item = Summed> + '_ {
+    let count = grid.cells.iter().product::<u32>() as usize;
+    let sums = read[..count * SUMS as usize]
+        .as_chunks::<{ SUMS as usize }>()
+        .0;
+    sums.iter().map(move |sums| {
+        let words = sums.as_chunks::<4>().0;
+        let float = |i: usize| f32::from_ne_bytes(words[i]);
+        let int = |i: usize| i32::from_ne_bytes(words[i]) as f32;
+        let mean = |i: usize| float(i) / (2 * DIRECTIONS) as f32;
+        Summed {
+            // Directions over the sphere average to a third of the identity.
+            l1: [mean(0), 3.0 * mean(1), 3.0 * mean(2), 3.0 * mean(3)],
+            moved: std::array::from_fn(|a| int(4 + a) / MOVE_STEPS * grid.cell / int(7).max(1.0)),
+            valid: u32::from_ne_bytes(words[8]) <= DIRECTIONS,
+        }
+    })
+}
 
 #[derive(PartialEq)]
 enum State {
@@ -162,6 +200,8 @@ pub struct Probes {
     /// The sums, read back for the stats.
     read: Buffer,
     grid: Option<Grid>,
+    /// The grid the probes hold, which shading reads until the next bake overwrites them.
+    baked: Option<Grid>,
     state: State,
     /// The probes' mean sky visibility.
     pub visibility: f32,
@@ -195,6 +235,7 @@ impl Probes {
                 host,
             )?,
             grid: None,
+            baked: None,
             state: State::Baked,
             visibility: 0.0,
             invalid: 0,
@@ -205,6 +246,9 @@ impl Probes {
     /// Bakes `grid` once the surfels settle.
     pub fn restart(&mut self, grid: Option<Grid>) {
         self.grid = grid;
+        if grid.is_none() {
+            self.baked = None;
+        }
         self.visibility = 0.0;
         self.invalid = 0;
         self.moved = 0.0;
@@ -242,8 +286,15 @@ impl Probes {
         }
         let d = &self.device;
         let region = vk::BufferCopy::default().size(count as u64 * 16);
+        // Shading in the frames before may still read the probes.
+        let read = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )];
         // SAFETY: recording outside a render pass, into this device's buffers, which hold `count`.
         unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&read));
             d.cmd_copy_buffer(cb, self.placed.raw, self.points.raw, &[region]);
             d.cmd_fill_buffer(cb, self.sums.raw, 0, count as u64 * SUMS, 0);
         }
@@ -259,49 +310,83 @@ impl Probes {
         let summed = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            )
+            .dst_access_mask(
+                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
+            )];
         let region = vk::BufferCopy::default().size(count as u64 * SUMS);
         // SAFETY: recording outside a render pass, between buffers of this device that fit `region`
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&summed));
             d.cmd_copy_buffer(cb, self.sums.raw, self.read.raw, &[region]);
         }
+        self.baked = Some(grid);
         self.state = State::Reading;
         Ok(())
     }
 
-    /// Reads a bake's sums after the frame's wait.
-    pub fn read(&mut self) {
+    /// Reads a bake's sums after the frame's wait, returning whether there was one.
+    pub fn read(&mut self) -> bool {
         let (State::Reading, Some(grid)) = (&self.state, self.grid) else {
-            return;
+            return false;
         };
-        let count = grid.cells.iter().product::<u32>() as usize;
         let (mut seen, mut moved) = (0.0f64, 0.0f64);
         self.invalid = 0;
-        for sums in self.read.bytes()[..count * SUMS as usize]
-            .as_chunks::<{ SUMS as usize }>()
-            .0
-        {
-            let words = sums.as_chunks::<4>().0;
-            let float = |i: usize| f64::from(f32::from_ne_bytes(words[i]));
-            let int = |i: usize| f64::from(i32::from_ne_bytes(words[i]));
-            seen += float(0);
+        for probe in summed(self.read.bytes(), grid) {
+            seen += f64::from(probe.l1[0]);
             // The lookup skips an invalid probe, so where it moved doesn't matter.
-            if u32::from_ne_bytes(words[8]) > DIRECTIONS {
+            if !probe.valid {
                 self.invalid += 1;
                 continue;
             }
-            let pushes = int(7).max(1.0);
-            let steps = (4..7)
-                .map(|i| (int(i) / pushes).powi(2))
+            moved += probe
+                .moved
+                .map(|m| f64::from(m).powi(2))
+                .iter()
                 .sum::<f64>()
                 .sqrt();
-            moved += steps / f64::from(MOVE_STEPS) * f64::from(grid.cell);
         }
-        self.visibility = (seen / (2 * DIRECTIONS as usize * count) as f64) as f32;
+        let count = grid.cells.iter().product::<u32>();
+        self.visibility = (seen / f64::from(count)) as f32;
         self.moved = (moved / f64::from(grid.cell)) as f32;
         self.state = State::Baked;
+        true
+    }
+
+    /// The bake just read: its grid, then each probe's position, 1 if valid, and L1 before
+    /// rounding to half precision, for hydra/image.py.
+    pub fn text(&mut self) -> String {
+        let Some(grid) = self.baked else {
+            return String::new();
+        };
+        let ([x, y, z], [nx, ny, nz]) = (grid.origin, grid.cells);
+        let mut text = format!("bake {x} {y} {z} {} {nx} {ny} {nz}\n", grid.cell);
+        let placed = self.placed.bytes().as_chunks::<16>().0;
+        for (probe, at) in summed(self.read.bytes(), grid).zip(placed) {
+            let at = at.as_chunks::<4>().0;
+            let [x, y, z] = std::array::from_fn(|a| f32::from_ne_bytes(at[a]) + probe.moved[a]);
+            let [c0, c1, c2, c3] = probe.l1;
+            let valid = u8::from(probe.valid);
+            text += &format!("{x} {y} {z} {valid} {c0} {c1} {c2} {c3}\n");
+        }
+        text
+    }
+
+    /// For shading, with no cells before a bake.
+    pub fn constants(&self) -> Constants {
+        let Some(grid) = self.baked else {
+            return Constants::default();
+        };
+        Constants {
+            origin: grid.origin,
+            cell: grid.cell,
+            cells: grid.cells,
+            padding: 0,
+            points: self.points.address,
+            probes: self.probes.address,
+        }
     }
 
     pub fn memory(&self) -> gpu::Memory {
@@ -392,8 +477,11 @@ mod tests {
         // 40 far points are 0.25% each side, below the percentile.
         let grid = place(&room(40)).unwrap();
         assert_eq!(grid.cells, [40; 3]);
-        assert!((grid.cell * 40.0 - 9.5).abs() < 1e-3, "{grid:?}");
-        assert!((grid.origin[0] - 0.25).abs() < 1e-3, "{grid:?}");
+        assert!((grid.cell * 38.0 - 9.5).abs() < 1e-3, "{grid:?}");
+        assert!(
+            (grid.origin[0] - (0.25 - grid.cell)).abs() < 1e-3,
+            "{grid:?}"
+        );
         // Control: at 2.5% each side, the far points are inside the percentile and the box.
         let grid = place(&room(400)).unwrap();
         assert!(grid.cell * 40.0 > 1e5, "{grid:?}");

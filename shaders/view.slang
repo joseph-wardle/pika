@@ -297,6 +297,19 @@ struct Slice
     uint occluded;
 };
 
+// The baked probes, src/grid.rs's. No cells until a bake.
+struct Probes
+{
+    // The first cell's corner.
+    float3 origin;
+    float cell;
+    uint3 cells;
+    // Each probe's moved position, with 1 in w if valid.
+    float4 *points;
+    // L1 sky visibility at half precision, as V(w) = c0 + dot(c1, w).
+    uint2 *probes;
+};
+
 // A pixel's slices, left by shaders/occlusion.slang for shading.
 struct Occlusion
 {
@@ -342,6 +355,7 @@ struct View
     float *depth;
     Occlusion *occlusion;
     Dome dome;
+    Probes probes;
 };
 
 // Jimenez's interleaved gradient noise, in [0, 1).
