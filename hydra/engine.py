@@ -1,7 +1,8 @@
 """Checks what a host sees of Pika through UsdImagingGL
 
     python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
-        <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda>
+        <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda> <sealed.usda> \
+        <holed.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -34,6 +35,8 @@ OPENING = 0.05
 LAYER = 38 * 38
 MOVED = LAYER * 0.4
 MOVING = 0.01
+# The sealed box's mean inside, in 8-bit levels.
+SEALED = 1
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
 # 8-bit levels.
 ROUGHNESS = 0.45
@@ -321,7 +324,30 @@ def sees(box, lidless, partitions, fbo):
     print(f"engine: the lidless box's probes see {visibility} of the sky, {expected:.3f} expected")
 
 
-def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions):
+def mean_level(path, fbo):
+    """The mean 8-bit green the scene's camera sees once a fresh session converges."""
+    engine, stage, params = scene(path)
+    frustum = UsdGeom.Camera(stage.GetPrimAtPath("/world/camera")).GetCamera(params.frame).frustum
+    engine.SetCameraState(frustum.ComputeViewMatrix(), frustum.ComputeProjectionMatrix())
+    converge(engine, stage, params, fbo)
+    image = pixels(fbo)
+    return sum(p >> 8 & 255 for p in image) / len(image)
+
+
+def dark(sealed, holed, fbo):
+    """A box a few cells across, sealed under a bright dome, is dark inside, and lit through a
+    hole in the wall behind the camera. The probes' blend still reaches a cell past the walls
+    there, so dark is under a level of 255 on average, not black."""
+    lit = mean_level(holed, fbo)
+    if lit < 2 * SEALED:
+        sys.exit(f"engine: the control failed: the holed box is {lit:.2f} of 255 inside")
+    level = mean_level(sealed, fbo)
+    if level >= SEALED:
+        sys.exit(f"engine: the sealed box lets in light, {level:.2f} of 255 on average")
+    print(f"engine: the sealed box is {level:.2f} of 255 inside, the holed one {lit:.2f}")
+
+
+def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -411,9 +437,10 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     settles(trough, fbo)
     captures(floor, floors, fbo)
     sees(box, lidless, partitions, fbo)
+    dark(sealed, holed, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 11:
+    if len(sys.argv) != 13:
         sys.exit(__doc__)
     main(*sys.argv[1:])
