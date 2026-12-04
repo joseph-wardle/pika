@@ -1,13 +1,19 @@
-//! The probe grid over the static scene.
+//! The probe grid over the static scene, and its probes' sky visibility baked from the surfels.
 
 use std::collections::{BTreeMap, HashMap};
 
+use ash::vk;
+
 use crate::draw;
+use crate::gpu::{self, Buffer};
 use crate::link::Links;
 use crate::store::{Instancer, Instancing, Store};
+use crate::surfel::{self, Listed, Square, Surfels};
 
 /// At 32 bytes each, 2 MB.
 const PROBES: u64 = 1 << 16;
+/// Directions a bake lists the surfels along, each sampled both ways, a hypothesis to measure.
+const DIRECTIONS: u32 = 64;
 
 /// Cubic cells, with a probe at each centre.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -104,6 +110,193 @@ pub fn points(store: &Store, statics: &BTreeMap<u64, Vec<[f64; 16]>>) -> Vec<[f3
     world
 }
 
+/// Must match `Push` in `shaders/probe.slang`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Push {
+    square: Square,
+    first: u32,
+    count: u32,
+    stride: u32,
+    directions: u32,
+    surfels: vk::DeviceAddress,
+    starts: vk::DeviceAddress,
+    members: vk::DeviceAddress,
+    points: vk::DeviceAddress,
+    sums: vk::DeviceAddress,
+    probes: vk::DeviceAddress,
+}
+
+#[derive(PartialEq)]
+enum State {
+    Due,
+    /// Recorded, with the sums still to read.
+    Reading,
+    Baked,
+}
+
+/// The probes' sky visibility, baked whole on the frame the surfels settle.
+pub struct Probes {
+    // A copy of the owner's device table. The owner's device outlives this, by field order.
+    device: ash::Device,
+    sky: gpu::Compute,
+    store: gpu::Compute,
+    /// Each probe's position, written by the host.
+    points: Buffer,
+    sums: Buffer,
+    /// L1 sky visibility at half precision.
+    probes: Buffer,
+    /// The sums, read back for the stats.
+    read: Buffer,
+    grid: Option<Grid>,
+    state: State,
+    /// The probes' mean sky visibility.
+    pub visibility: f32,
+}
+
+impl Probes {
+    pub fn new(device: &gpu::Device, spirv: &[u32]) -> Result<Self, String> {
+        let compute = |name| gpu::Compute::new(device, spirv, name, size_of::<Push>());
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let addressed = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let copied =
+            usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        Ok(Self {
+            device: device.raw.clone(),
+            sky: compute(c"sky")?,
+            store: compute(c"store")?,
+            points: Buffer::host(device, PROBES * 12, addressed, host)?,
+            sums: Buffer::device_local(device, PROBES * 16, copied)?,
+            probes: Buffer::device_local(device, PROBES * 8, usage)?,
+            read: Buffer::host(
+                device,
+                PROBES * 16,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                host,
+            )?,
+            grid: None,
+            state: State::Baked,
+            visibility: 0.0,
+        })
+    }
+
+    /// Bakes `grid` once the surfels settle.
+    pub fn restart(&mut self, grid: Option<Grid>) {
+        self.grid = grid;
+        self.visibility = 0.0;
+        self.state = match grid {
+            Some(_) => State::Due,
+            None => State::Baked,
+        };
+    }
+
+    /// Whether the probes hold the static scene's visibility.
+    pub fn settled(&self) -> bool {
+        self.state == State::Baked
+    }
+
+    /// Records the bake if one is due and the surfels have settled, outside a render pass.
+    pub fn bake(
+        &mut self,
+        device: &gpu::Device,
+        cb: vk::CommandBuffer,
+        surfels: &mut Surfels,
+    ) -> Result<(), String> {
+        let (State::Due, Some(grid), true) = (&self.state, self.grid, surfels.settled()) else {
+            return Ok(());
+        };
+        let count = grid.cells.iter().product::<u32>();
+        let [nx, ny, _] = grid.cells.map(|n| n as usize);
+        let points = self.points.bytes();
+        for p in 0..count as usize {
+            let index = [p % nx, p / nx % ny, p / nx / ny];
+            let point: [f32; 3] =
+                std::array::from_fn(|a| grid.origin[a] + (index[a] as f32 + 0.5) * grid.cell);
+            points[p * 12..p * 12 + 12].copy_from_slice(gpu::bytes(&point));
+        }
+        let d = &self.device;
+        // SAFETY: recording outside a render pass, into this device's buffer, which holds `count`.
+        unsafe { d.cmd_fill_buffer(cb, self.sums.raw, 0, count as u64 * 16, 0) };
+        let probes = 0..count;
+        let mut last = None;
+        for i in 0..DIRECTIONS {
+            let listed = surfels.list(device, cb, direction(i))?;
+            surfel::barrier(d, cb);
+            let push = |first, count, stride| self.push(&listed, first, count, stride);
+            self.sky.record(cb, std::slice::from_ref(&probes), push);
+            last = Some(listed);
+        }
+        let Some(listed) = last else {
+            return Ok(());
+        };
+        surfel::barrier(d, cb);
+        let push = |first, count, stride| self.push(&listed, first, count, stride);
+        self.store.record(cb, &[probes], push);
+        let summed = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+        let region = vk::BufferCopy::default().size(count as u64 * 16);
+        // SAFETY: recording outside a render pass, between buffers of this device that fit `region`
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&summed));
+            d.cmd_copy_buffer(cb, self.sums.raw, self.read.raw, &[region]);
+        }
+        self.state = State::Reading;
+        Ok(())
+    }
+
+    /// Reads a bake's sums after the frame's wait.
+    pub fn read(&mut self) {
+        let (State::Reading, Some(grid)) = (&self.state, self.grid) else {
+            return;
+        };
+        let count = grid.cells.iter().product::<u32>() as usize;
+        let sums = self.read.bytes()[..count * 16].as_chunks::<16>().0;
+        let seen: f64 = sums
+            .iter()
+            .map(|s| f64::from(f32::from_ne_bytes([s[0], s[1], s[2], s[3]])))
+            .sum();
+        self.visibility = (seen / (2 * DIRECTIONS as usize * count) as f64) as f32;
+        self.state = State::Baked;
+    }
+
+    pub fn memory(&self) -> gpu::Memory {
+        let mut memory = self.points.memory();
+        for b in [&self.sums, &self.probes, &self.read] {
+            memory += b.memory();
+        }
+        memory
+    }
+
+    fn push(&self, listed: &Listed, first: u32, count: u32, stride: u32) -> Push {
+        Push {
+            square: listed.square,
+            first,
+            count,
+            stride,
+            directions: DIRECTIONS,
+            surfels: listed.surfels,
+            starts: listed.starts,
+            members: listed.members,
+            points: self.points.address,
+            sums: self.sums.address,
+            probes: self.probes.address,
+        }
+    }
+}
+
+/// The `i`th of `DIRECTIONS` spread evenly over a hemisphere: even in height, which is even in
+/// area, and turned by the golden angle.
+fn direction(i: u32) -> [f32; 3] {
+    let z = (i as f32 + 0.5) / DIRECTIONS as f32;
+    let r = (1.0 - z * z).sqrt();
+    let turn = i as f32 * std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    [r * turn.cos(), r * turn.sin(), z]
+}
+
 /// Whether an instancer above has moved. Placement has refused a chain that loops.
 fn carried<'a>(instancers: &HashMap<&str, &'a Instancer>, mut at: Option<&'a Instancing>) -> bool {
     while let Some(instancing) = at {
@@ -190,6 +383,37 @@ mod tests {
         store.set_transform(lone, shifted(20.0)).unwrap();
         store.set_instance_primvars(i, spread(200.0)).unwrap();
         assert!(points(&store, &statics(&store, &[])).is_empty());
+    }
+
+    #[test]
+    fn directions_both_ways_average_to_a_third_of_the_identity() {
+        // The store's L1 divides by it.
+        let spread = |direction: &dyn Fn(u32) -> [f32; 3]| {
+            let mut m = [[0.0f32; 3]; 3];
+            for d in (0..DIRECTIONS).map(direction) {
+                for (row, a) in m.iter_mut().zip(d) {
+                    for (v, b) in row.iter_mut().zip(d) {
+                        *v += a * b / DIRECTIONS as f32;
+                    }
+                }
+            }
+            m
+        };
+        let m = spread(&direction);
+        for (i, row) in m.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                let expected = if i == j { 1.0 / 3.0 } else { 0.0 };
+                assert!((v - expected).abs() < 0.01, "{m:?}");
+            }
+        }
+        // Control: even in angle from the pole, the directions crowd it.
+        let crowded = |i: u32| {
+            let a = (i as f32 + 0.5) / DIRECTIONS as f32 * std::f32::consts::FRAC_PI_2;
+            let [x, y, _] = direction(i);
+            let r = (x * x + y * y).sqrt();
+            [x / r * a.sin(), y / r * a.sin(), a.cos()]
+        };
+        assert!(spread(&crowded)[2][2] > 0.4);
     }
 
     #[test]

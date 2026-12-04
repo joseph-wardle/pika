@@ -7,7 +7,7 @@ use ash::vk;
 use pika::commands::Commands;
 use pika::gpu::{self, Buffer};
 use pika::shader::Shader;
-use pika::surfel::{Along, Lists, NONE};
+use pika::surfel::{self, Along, Lists, NONE};
 use pika::target::{self, Target};
 
 /// The target's width and height. A power of two keeps the shader's mapping from pixels to NDC
@@ -396,7 +396,10 @@ impl<'a> Listed<'a> {
         };
         let cb = self.commands.begin()?;
         let held = surfels.len() as u32;
-        self.lists.record(cb, self.surfels.address, held, &along);
+        let listed = (self.lists).record(self.device, cb, self.surfels.address, held, &along)?;
+        surfel::barrier(&self.device.raw, cb);
+        self.lists.link(cb, &listed);
+        let links = self.lists.links().ok_or("the lists hold no links")?;
         let written = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -410,7 +413,7 @@ impl<'a> Listed<'a> {
                 cb,
                 &vk::DependencyInfo::default().memory_barriers(&[written]),
             );
-            d.cmd_copy_buffer(cb, self.lists.links.raw, self.links.raw, &[region]);
+            d.cmd_copy_buffer(cb, links.raw, self.links.raw, &[region]);
         }
         self.commands.submit()?;
         self.commands.wait()?;

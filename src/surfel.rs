@@ -66,10 +66,11 @@ pub struct Surfels {
     /// How many the reserve holds.
     pub held: u32,
     warned: bool,
+    lists: Lists,
 }
 
 impl Surfels {
-    pub fn new(device: &gpu::Device, spirv: &[u32]) -> Result<Self, String> {
+    pub fn new(device: &gpu::Device, spirv: &[u32], lists: &[u32]) -> Result<Self, String> {
         let d = &device.raw;
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let count =
@@ -91,6 +92,7 @@ impl Surfels {
             state: State::Held,
             held: 0,
             warned: false,
+            lists: Lists::new(device, lists)?,
         };
         // SAFETY: the device is alive and `layout_info` outlives the call.
         s.layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
@@ -174,10 +176,7 @@ impl Surfels {
             )?),
         };
         self.count.bytes().fill(0);
-        // A surface on the grid's face would clip, and probes at its edge see past it.
-        let low = grid.origin.map(|o| o - grid.cell);
-        let high: [f32; 3] =
-            std::array::from_fn(|a| grid.origin[a] + (grid.cells[a] + 1) as f32 * grid.cell);
+        let [low, high] = reach(grid);
         // Each axis appends after the last.
         let appended = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
@@ -285,13 +284,42 @@ impl Surfels {
         self.state = State::Due;
     }
 
+    /// Records the lists of the surfels held along `direction`, a unit vector, once settled.
+    pub fn list(
+        &mut self,
+        device: &gpu::Device,
+        cb: vk::CommandBuffer,
+        direction: [f32; 3],
+    ) -> Result<Listed, String> {
+        let grid = self.grid.ok_or("lists of surfels captured over no grid")?;
+        let [low, high] = reach(grid);
+        let along = Along {
+            direction,
+            low,
+            high,
+            spacing: self.spacing,
+        };
+        // Without a reserve none are held, so no list reads the address.
+        let surfels = self.reserve.as_ref().map_or(0, |r| r.address);
+        self.lists.record(device, cb, surfels, self.held, &along)
+    }
+
     pub fn memory(&self) -> gpu::Memory {
         let mut memory = self.count.memory();
+        memory += self.lists.memory();
         for b in self.reserve.iter().chain(&self.records) {
             memory += b.memory();
         }
         memory
     }
+}
+
+/// The capture's box, a cell past `grid`, since a surface on the grid's face would clip, and
+/// probes at its edge see past it.
+fn reach(grid: Grid) -> [[f32; 3]; 2] {
+    let low = grid.origin.map(|o| o - grid.cell);
+    let high = std::array::from_fn(|a| grid.origin[a] + (grid.cells[a] + 1) as f32 * grid.cell);
+    [low, high]
 }
 
 impl Drop for Surfels {
@@ -310,19 +338,29 @@ const ACROSS: u32 = 2048;
 /// A link with no neighbour that way.
 pub const NONE: u32 = u32::MAX;
 
-/// Must match `Push` in `shaders/lists.slang`.
+/// The square of lists across a direction. Must match `Square` in `shaders/square.slang`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ListPush {
+pub struct Square {
     direction: [f32; 3],
     pixel: f32,
     across: [f32; 3],
     side: u32,
     up: [f32; 3],
-    first: u32,
+    unused: u32,
     low: [f32; 2],
+    padding: [u32; 2],
+}
+
+/// Must match `Push` in `shaders/lists.slang`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ListPush {
+    square: Square,
+    first: u32,
     count: u32,
     stride: u32,
+    unused: u32,
     surfels: vk::DeviceAddress,
     counts: vk::DeviceAddress,
     starts: vk::DeviceAddress,
@@ -340,7 +378,25 @@ pub struct Along {
     pub spacing: f32,
 }
 
-/// The surfels sorted into lists along a direction, each linked to its neighbours along it.
+/// Lists recorded along a direction, for the passes after them.
+#[derive(Clone, Copy)]
+pub struct Listed {
+    pub square: Square,
+    pub surfels: vk::DeviceAddress,
+    pub held: u32,
+    /// Each list's first member, with the total after the last list.
+    pub starts: vk::DeviceAddress,
+    pub members: vk::DeviceAddress,
+}
+
+struct ListBuffers {
+    starts: Buffer,
+    slots: Buffer,
+    members: Buffer,
+    links: Buffer,
+}
+
+/// The surfels sorted into lists along a direction, each linkable to its neighbours along it.
 pub struct Lists {
     // A copy of the owner's device table. The owner's device outlives this, by field order.
     device: ash::Device,
@@ -348,110 +404,171 @@ pub struct Lists {
     scan: gpu::Compute,
     fill: gpu::Compute,
     link: gpu::Compute,
-    starts: Buffer,
-    slots: Buffer,
-    members: Buffer,
-    /// Each surfel's neighbours before and after it, or `NONE`.
-    pub links: Buffer,
+    /// Allocated by the first lists, as the reserve is.
+    buffers: Option<ListBuffers>,
 }
 
 impl Lists {
     pub fn new(device: &gpu::Device, spirv: &[u32]) -> Result<Self, String> {
         let compute = |name| gpu::Compute::new(device, spirv, name, size_of::<ListPush>());
-        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
-        let per_surfel = |bytes: u64| Buffer::device_local(device, RESERVE as u64 * bytes, storage);
-        let starts = (ACROSS * ACROSS + 1) as u64 * 4;
-        let copied = storage | vk::BufferUsageFlags::TRANSFER_SRC;
         Ok(Self {
             device: device.raw.clone(),
             count: compute(c"count")?,
             scan: compute(c"scan")?,
             fill: compute(c"fill")?,
             link: compute(c"link")?,
-            starts: Buffer::device_local(
-                device,
-                starts,
-                storage | vk::BufferUsageFlags::TRANSFER_DST,
-            )?,
-            slots: per_surfel(4)?,
-            members: per_surfel(4)?,
-            links: Buffer::device_local(device, RESERVE as u64 * 8, copied)?,
+            buffers: None,
         })
     }
 
     /// Records the lists of the first `held` surfels at `surfels`, at most `RESERVE`, outside a
-    /// render pass. The caller orders reads of `links` after.
+    /// render pass. The caller orders reads after.
     pub fn record(
-        &self,
+        &mut self,
+        device: &gpu::Device,
         cb: vk::CommandBuffer,
         surfels: vk::DeviceAddress,
         held: u32,
         along: &Along,
-    ) {
-        let d = along.direction;
-        // Any axis far from the direction.
-        let axis = match d.map(f32::abs) {
-            [x, y, z] if x <= y && x <= z => [1.0, 0.0, 0.0],
-            [_, y, z] if y <= z => [0.0, 1.0, 0.0],
-            _ => [0.0, 0.0, 1.0],
+    ) -> Result<Listed, String> {
+        let b = match &mut self.buffers {
+            Some(b) => b,
+            slot => {
+                let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+                let per_surfel =
+                    |bytes: u64| Buffer::device_local(device, RESERVE as u64 * bytes, storage);
+                let starts = (ACROSS * ACROSS + 1) as u64 * 4;
+                let filled = storage | vk::BufferUsageFlags::TRANSFER_DST;
+                let copied = storage | vk::BufferUsageFlags::TRANSFER_SRC;
+                slot.insert(ListBuffers {
+                    starts: Buffer::device_local(device, starts, filled)?,
+                    slots: per_surfel(4)?,
+                    members: per_surfel(4)?,
+                    links: Buffer::device_local(device, RESERVE as u64 * 8, copied)?,
+                })
+            }
         };
-        let across = normalize(cross(d, axis));
-        let up = cross(d, across);
-        let centre: [f32; 3] = std::array::from_fn(|a| (along.low[a] + along.high[a]) / 2.0);
-        let half: [f32; 3] = std::array::from_fn(|a| (along.high[a] - along.low[a]) / 2.0);
-        let radius = dot(half, half).sqrt();
-        // Neighbours on a slope through three corners of a cube are a face diagonal apart, so a
-        // list this wide holds one of every surface it crosses.
-        let pixel = f32::max(along.spacing * 1.415, 2.0 * radius / ACROSS as f32);
-        let side = ((2.0 * radius / pixel).ceil() as u32).clamp(1, ACROSS);
-        let push = |first, count, stride| ListPush {
-            direction: d,
-            pixel,
-            across,
-            side,
-            up,
-            first,
-            low: [dot(centre, across) - radius, dot(centre, up) - radius],
-            count,
-            stride,
+        let square = square(along);
+        let listed = Listed {
+            square,
             surfels,
-            counts: self.starts.address,
-            starts: self.starts.address,
-            slots: self.slots.address,
-            members: self.members.address,
-            links: self.links.address,
+            held,
+            starts: b.starts.address,
+            members: b.members.address,
         };
+        let push = |first, count, stride| push(b, &listed, first, count, stride);
         let surfels = 0..held;
         // One group.
         let lanes = 0..64;
-        let written = [vk::MemoryBarrier2::default()
+        let starts = (square.side * square.side + 1) as u64 * 4;
+        // The last lists' clear and readers finish first.
+        let read = [vk::MemoryBarrier2::default()
             .src_stage_mask(
                 vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
             )
-            .src_access_mask(
-                vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            )
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(
-                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            )];
-        let barrier = || {
-            let info = vk::DependencyInfo::default().memory_barriers(&written);
-            // SAFETY: the command buffer is recording outside a render pass.
-            unsafe { self.device.cmd_pipeline_barrier2(cb, &info) };
-        };
-        let starts = (side * side + 1) as u64 * 4;
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+        let read = vk::DependencyInfo::default().memory_barriers(&read);
         // SAFETY: recording outside a render pass, into this device's buffer, which holds `starts`.
-        unsafe { (self.device).cmd_fill_buffer(cb, self.starts.raw, 0, starts, 0) };
-        barrier();
+        unsafe {
+            self.device.cmd_pipeline_barrier2(cb, &read);
+            (self.device).cmd_fill_buffer(cb, b.starts.raw, 0, starts, 0);
+        }
+        barrier(&self.device, cb);
         self.count.record(cb, std::slice::from_ref(&surfels), push);
-        barrier();
+        barrier(&self.device, cb);
         self.scan.record(cb, &[lanes], push);
-        barrier();
-        self.fill.record(cb, std::slice::from_ref(&surfels), push);
-        barrier();
+        barrier(&self.device, cb);
+        self.fill.record(cb, &[surfels], push);
+        Ok(listed)
+    }
+
+    /// Links each surfel of `listed` to its neighbours, into `links()`. The caller orders the
+    /// lists' writes before, and reads of the links after.
+    pub fn link(&self, cb: vk::CommandBuffer, listed: &Listed) {
+        let Some(b) = &self.buffers else {
+            return;
+        };
+        let push = |first, count, stride| push(b, listed, first, count, stride);
+        let surfels = 0..listed.held;
         self.link.record(cb, &[surfels], push);
     }
+
+    /// Each surfel's neighbours before and after it, or `NONE`, once linked.
+    pub fn links(&self) -> Option<&Buffer> {
+        self.buffers.as_ref().map(|b| &b.links)
+    }
+
+    pub fn memory(&self) -> gpu::Memory {
+        let mut memory = gpu::Memory::default();
+        for b in self.buffers.iter() {
+            for buffer in [&b.starts, &b.slots, &b.members, &b.links] {
+                memory += buffer.memory();
+            }
+        }
+        memory
+    }
+}
+
+fn push(b: &ListBuffers, listed: &Listed, first: u32, count: u32, stride: u32) -> ListPush {
+    ListPush {
+        square: listed.square,
+        first,
+        count,
+        stride,
+        unused: 0,
+        surfels: listed.surfels,
+        counts: b.starts.address,
+        starts: b.starts.address,
+        slots: b.slots.address,
+        members: b.members.address,
+        links: b.links.address,
+    }
+}
+
+fn square(along: &Along) -> Square {
+    let d = along.direction;
+    // Any axis far from the direction.
+    let axis = match d.map(f32::abs) {
+        [x, y, z] if x <= y && x <= z => [1.0, 0.0, 0.0],
+        [_, y, z] if y <= z => [0.0, 1.0, 0.0],
+        _ => [0.0, 0.0, 1.0],
+    };
+    let across = normalize(cross(d, axis));
+    let up = cross(d, across);
+    let centre: [f32; 3] = std::array::from_fn(|a| (along.low[a] + along.high[a]) / 2.0);
+    let half: [f32; 3] = std::array::from_fn(|a| (along.high[a] - along.low[a]) / 2.0);
+    let radius = dot(half, half).sqrt();
+    // Neighbours on a slope through three corners of a cube are a face diagonal apart, so a list
+    // this wide holds one of every surface it crosses.
+    let pixel = f32::max(along.spacing * 1.415, 2.0 * radius / ACROSS as f32);
+    Square {
+        direction: d,
+        pixel,
+        across,
+        side: ((2.0 * radius / pixel).ceil() as u32).clamp(1, ACROSS),
+        up,
+        unused: 0,
+        low: [dot(centre, across) - radius, dot(centre, up) - radius],
+        padding: [0; 2],
+    }
+}
+
+/// Orders compute and transfer writes before compute reads and writes, outside a render pass.
+pub fn barrier(device: &ash::Device, cb: vk::CommandBuffer) {
+    let written = [vk::MemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+        )
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        )];
+    let info = vk::DependencyInfo::default().memory_barriers(&written);
+    // SAFETY: the command buffer is recording outside a render pass.
+    unsafe { device.cmd_pipeline_barrier2(cb, &info) };
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {

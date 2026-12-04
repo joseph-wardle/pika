@@ -14,7 +14,7 @@ use crate::dome::Dome;
 use crate::film::Film;
 use crate::geometry::Geometry;
 use crate::gpu;
-use crate::grid::{self, Grid};
+use crate::grid::{self, Grid, Probes};
 use crate::light::{self, Tiles};
 use crate::occlusion::Occlusion;
 use crate::raster::{self, Raster};
@@ -160,6 +160,7 @@ pub struct Renderer {
     dome: Dome,
     film: Film,
     occlusion: Occlusion,
+    probes: Probes,
     surfels: Surfels,
     geometry: Geometry,
     grid: Option<Grid>,
@@ -270,6 +271,8 @@ impl Renderer {
                 sky,
                 occlusion,
                 surfel,
+                lists,
+                probe,
             ],
             compiled,
         ) = shader::builtins([
@@ -284,6 +287,8 @@ impl Renderer {
             "sky",
             "occlusion",
             "surfel",
+            "lists",
+            "probe",
         ])?;
         stats.compiled_shaders = compiled;
         let bake = Bake::new()?;
@@ -300,7 +305,8 @@ impl Renderer {
             dome: Dome::new(&device, &dome.spirv, &sky.spirv, bake)?,
             film: Film::new(&device, &film.spirv)?,
             occlusion: Occlusion::new(&device, &occlusion.spirv)?,
-            surfels: Surfels::new(&device, &surfel.spirv)?,
+            probes: Probes::new(&device, &probe.spirv)?,
+            surfels: Surfels::new(&device, &surfel.spirv, &lists.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
             grid: None,
             device,
@@ -355,7 +361,7 @@ impl Renderer {
         let unchanged = moved == Moved::default()
             && placed == Some(&(buffers, inputs.clone()))
             && self.shade.settled()
-            && self.surfels.settled();
+            && self.probes.settled();
         if unchanged && self.film.converged() {
             return Ok(true);
         }
@@ -368,6 +374,7 @@ impl Renderer {
             let statics = grid::statics(&self.store, &inputs.render_tags);
             self.grid = grid::place(&grid::points(&self.store, &statics));
             (self.surfels).restart(self.grid, statics.into_keys().collect());
+            self.probes.restart(self.grid);
         }
         laps.lap("grid");
         self.shadows.reserve(&self.device, inputs.shadow_pool)?;
@@ -398,6 +405,9 @@ impl Renderer {
         (self.surfels).capture(&self.device, cb, &self.geometry, addresses.as_ref())?;
         self.commands.mark("surfels")?;
         laps.lap("surfels");
+        (self.probes).bake(&self.device, cb, &mut self.surfels)?;
+        self.commands.mark("probes")?;
+        laps.lap("probes");
         let footprints = (self.geometry).footprints(&camera.view_projection, [w, h]);
         laps.lap("need");
         let shading = (self.shade).update(
@@ -564,7 +574,7 @@ impl Renderer {
             return Ok(false);
         }
         self.collect(pending, &buffers, &mut aovs)?;
-        Ok(self.shade.settled() && self.film.converged() && self.surfels.settled())
+        Ok(self.shade.settled() && self.film.converged() && self.probes.settled())
     }
 
     /// Places the pending frame, but only if `aovs` are the buffers it was drawn for.
@@ -577,6 +587,7 @@ impl Renderer {
         let target = (self.target.as_mut()).ok_or("a frame is pending without its target")?;
         let times = self.commands.wait()?;
         self.surfels.read();
+        self.probes.read();
         let drawn = match (&mut self.view, pending.culled) {
             (Some(view), true) => view.drawn(),
             _ => [0; 2],
@@ -624,6 +635,7 @@ impl Renderer {
             materials: self.shade.memory(),
             shadows: self.shadows.memory(),
             surfels: self.surfels.memory(),
+            probes: self.probes.memory(),
             vram_used,
             vram_budget,
         };
@@ -637,6 +649,7 @@ impl Renderer {
             drawn,
             shadow,
             surfels: self.surfels.held,
+            sky_visibility: self.probes.visibility,
             memory,
         })?;
         self.placed = fits.then_some((pending.buffers, pending.inputs));

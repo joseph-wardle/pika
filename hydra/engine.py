@@ -1,12 +1,13 @@
 """Checks what a host sees of Pika through UsdImagingGL
 
     python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
-        <floor.usda> <floors.usda>
+        <floor.usda> <floors.usda> <box.usda> <lidless.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
 
 import glob
+import math
 import os
 import sys
 import tempfile
@@ -26,6 +27,8 @@ SAMPLES = 64
 # src/surfel.rs PER_CELL and RESERVE.
 PER_CELL = 4
 RESERVE = 1 << 22
+# Of the lidless box's mean visibility, for the lists' width and the few directions.
+OPENING = 0.05
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
 # 8-bit levels.
 ROUGHNESS = 0.45
@@ -250,7 +253,41 @@ def captures(floor, floors, fbo):
     print(f"engine: the stacked floors would take {200 / spacing**2:.0f} surfels, and took {held}")
 
 
-def main(clay, painted, mipped, penumbra, trough, floor, floors):
+def opening(x, y, z):
+    """The fraction of the sphere the unit box's top, y = 1, fills seen from inside."""
+    h = 1 - y
+
+    def corner(a, b):
+        return math.atan(a * b / (h * math.sqrt(a * a + b * b + h * h)))
+
+    x0, x1, z0, z1 = -x, 1 - x, -z, 1 - z
+    return (corner(x1, z1) - corner(x0, z1) - corner(x1, z0) + corner(x0, z0)) / (4 * math.pi)
+
+
+def sky(path, fbo):
+    """The probes' mean sky visibility and the grid, once a fresh session converges."""
+    engine, stage, params = scene(path)
+    converge(engine, stage, params, fbo)
+    stats = engine.GetRenderStats()
+    return stats["sky_visibility"], [int(stats[k]) for k in ("grid_x", "grid_y", "grid_z")], stats["grid_cell"]
+
+
+def sees(box, lidless, fbo):
+    """A closed box's probes see no sky, and an open box's see the opening's solid angle."""
+    visibility, cells, cell = sky(box, fbo)
+    if visibility != 0:
+        sys.exit(f"engine: the closed box's probes see {visibility} of the sky, not none")
+    print(f"engine: the closed box's {cells} probes see none of the sky")
+    visibility, cells, cell = sky(lidless, fbo)
+    centres = [[(i + 0.5) * cell for i in range(n)] for n in cells]
+    expected = sum(opening(x, y, z) for x in centres[0] for y in centres[1] for z in centres[2])
+    expected /= cells[0] * cells[1] * cells[2]
+    if abs(visibility / expected - 1) > OPENING:
+        sys.exit(f"engine: the lidless box's probes see {visibility} of the sky, not {expected:.3f}")
+    print(f"engine: the lidless box's probes see {visibility} of the sky, {expected:.3f} expected")
+
+
+def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -339,9 +376,10 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors):
     accumulates(penumbra, fbo)
     settles(trough, fbo)
     captures(floor, floors, fbo)
+    sees(box, lidless, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 8:
+    if len(sys.argv) != 10:
         sys.exit(__doc__)
     main(*sys.argv[1:])

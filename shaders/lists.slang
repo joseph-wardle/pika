@@ -1,12 +1,7 @@
 // The surfel lists along one direction, as EEVEE's irradiance bake builds them: the surfels binned
 // into a square of lists across the direction, each linked to its neighbours along it.
 
-// src/surfel.rs BYTES.
-struct Surfel
-{
-    float3 position;
-    float3 normal;
-};
+#include "square.slang"
 
 // src/surfel.rs NONE.
 static const uint NONE = 0xffffffff;
@@ -14,16 +9,11 @@ static const uint NONE = 0xffffffff;
 // src/surfel.rs mirrors it.
 struct Push
 {
-    float3 direction;
-    float pixel;
-    float3 across;
-    uint side;
-    float3 up;
+    Square square;
     uint first;
-    // The square's corner, across then up.
-    float2 low;
     uint count;
     uint stride;
+    uint unused;
     Surfel *surfels;
     Atomic<uint> *counts;
     // The counts scanned in place: each list's first member, with the total after the last list.
@@ -38,13 +28,9 @@ struct Push
 [[vk::push_constant]]
 ConstantBuffer<Push> push;
 
-// Clamped, so a surfel past the square joins an edge list.
 uint list_of(uint s)
 {
-    float3 p = push.surfels[s].position;
-    float2 q = (float2(dot(p, push.across), dot(p, push.up)) - push.low) / push.pixel;
-    uint2 l = uint2(clamp(q, 0, float(push.side - 1)));
-    return l.y * push.side + l.x;
+    return list_of(push.square, push.surfels[s].position);
 }
 
 // Ties fall to position, not index, so the links don't depend on the capture's order.
@@ -52,8 +38,8 @@ bool before(uint a, uint b)
 {
     float3 p = push.surfels[a].position;
     float3 q = push.surfels[b].position;
-    float s = dot(p, push.direction);
-    float t = dot(q, push.direction);
+    float s = dot(p, push.square.direction);
+    float t = dot(q, push.square.direction);
     if (s != t)
         return s < t;
     if (p.x != q.x)
@@ -83,7 +69,7 @@ groupshared uint sums[64];
 [numthreads(64, 1, 1)]
 void scan(uint3 lane : SV_GroupThreadID)
 {
-    uint total = push.side * push.side + 1;
+    uint total = push.square.side * push.square.side + 1;
     uint run = (total + 63) / 64;
     uint first = lane.x * run;
     uint end = min(first + run, total);
