@@ -1,6 +1,6 @@
 #usda 1.0
 (
-    doc = """A unit floor, the scene hydra/engine.py counts surfels in: a flat grid of 256 by 256 cells, captured 4 surfels across each."""
+    doc = """A unit floor, the scene hydra/engine.py counts surfels in: a grid of 181 by 181 by 2 cells, captured 4 surfels across each."""
     defaultPrim = "world"
     metersPerUnit = 1
     upAxis = "Y"

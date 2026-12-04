@@ -1,7 +1,7 @@
 """Checks what a host sees of Pika through UsdImagingGL
 
     python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
-        <floor.usda> <floors.usda> <box.usda> <lidless.usda>
+        <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -29,6 +29,11 @@ PER_CELL = 4
 RESERVE = 1 << 22
 # Of the lidless box's mean visibility, for the lists' width and the few directions.
 OPENING = 0.05
+# The partitions' layers of probes, of the 40 cubed: the one past the single wall each moves 0.4
+# of a cell, and the enclosed one's moves don't count.
+LAYER = 40 * 40
+MOVED = LAYER * 0.4
+MOVING = 0.01
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
 # 8-bit levels.
 ROUGHNESS = 0.45
@@ -264,21 +269,35 @@ def opening(x, y, z):
     return (corner(x1, z1) - corner(x0, z1) - corner(x1, z0) + corner(x0, z0)) / (4 * math.pi)
 
 
-def sky(path, fbo):
-    """The probes' mean sky visibility and the grid, once a fresh session converges."""
+def probes(path, fbo):
+    """The stats once a fresh session converges, and the grid."""
     engine, stage, params = scene(path)
     converge(engine, stage, params, fbo)
     stats = engine.GetRenderStats()
-    return stats["sky_visibility"], [int(stats[k]) for k in ("grid_x", "grid_y", "grid_z")], stats["grid_cell"]
+    return stats, [int(stats[k]) for k in ("grid_x", "grid_y", "grid_z")], stats["grid_cell"]
 
 
-def sees(box, lidless, fbo):
-    """A closed box's probes see no sky, and an open box's see the opening's solid angle."""
-    visibility, cells, cell = sky(box, fbo)
-    if visibility != 0:
-        sys.exit(f"engine: the closed box's probes see {visibility} of the sky, not none")
+def sees(box, lidless, partitions, fbo):
+    """A closed box's probes see no sky, and an open box's see the opening's solid angle. Walls
+    across the closed box enclose a layer of probes and move another out, where the box alone
+    neither encloses nor moves any."""
+    stats, cells, cell = probes(box, fbo)
+    if stats["sky_visibility"] != 0:
+        sys.exit(f"engine: the closed box's probes see {stats['sky_visibility']} of the sky, not none")
     print(f"engine: the closed box's {cells} probes see none of the sky")
-    visibility, cells, cell = sky(lidless, fbo)
+    invalid, moves = stats["invalid_probes"], stats["probe_moves"]
+    if invalid != 0 or moves >= 1:
+        sys.exit(f"engine: the closed box has {invalid} invalid probes and moved them {moves} cells")
+    print(f"engine: the closed box has no invalid probes and moved them {moves} cells")
+    walled, _, _ = probes(partitions, fbo)
+    invalid, moves = walled["invalid_probes"], walled["probe_moves"]
+    if invalid != LAYER or abs(moves / MOVED - 1) > MOVING:
+        sys.exit(f"engine: the walls left {invalid} probes invalid, not {LAYER}, "
+                 f"and moved them {moves} cells, not {MOVED:.0f}")
+    print(f"engine: the walls left {invalid} probes invalid and moved them {moves} cells, "
+          f"{MOVED:.0f} expected")
+    stats, cells, cell = probes(lidless, fbo)
+    visibility = stats["sky_visibility"]
     centres = [[(i + 0.5) * cell for i in range(n)] for n in cells]
     expected = sum(opening(x, y, z) for x in centres[0] for y in centres[1] for z in centres[2])
     expected /= cells[0] * cells[1] * cells[2]
@@ -287,7 +306,7 @@ def sees(box, lidless, fbo):
     print(f"engine: the lidless box's probes see {visibility} of the sky, {expected:.3f} expected")
 
 
-def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless):
+def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -376,10 +395,10 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless):
     accumulates(penumbra, fbo)
     settles(trough, fbo)
     captures(floor, floors, fbo)
-    sees(box, lidless, fbo)
+    sees(box, lidless, partitions, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 10:
+    if len(sys.argv) != 11:
         sys.exit(__doc__)
     main(*sys.argv[1:])

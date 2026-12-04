@@ -1,6 +1,6 @@
 //! One record per Hydra sync and per rendered frame, written as `key value` pairs. A key ending
-//! in `_ms` is in milliseconds, `grid_cell` is in scene units and `sky_visibility` a fraction, all
-//! with three decimals, and every other value is a whole count.
+//! in `_ms` is in milliseconds, `grid_cell` is in scene units, `sky_visibility` a fraction and
+//! `probe_moves` in cells, all with three decimals, and every other value is a whole count.
 
 use std::fs::File;
 use std::io::Write;
@@ -93,6 +93,9 @@ pub struct Frame {
     pub surfels: u32,
     /// The probes' mean.
     pub sky_visibility: f32,
+    pub invalid_probes: u32,
+    /// The valid probes', summed in cells.
+    pub probe_moves: f32,
     pub memory: Memory,
 }
 
@@ -363,6 +366,8 @@ impl Frame {
         pairs.push(("grid_cell".into(), f64::from(cell)));
         pairs.push(("surfels".into(), f64::from(self.surfels)));
         pairs.push(("sky_visibility".into(), f64::from(self.sky_visibility)));
+        pairs.push(("invalid_probes".into(), f64::from(self.invalid_probes)));
+        pairs.push(("probe_moves".into(), f64::from(self.probe_moves)));
         pairs
     }
 }
@@ -370,7 +375,8 @@ impl Frame {
 fn line(kind: &str, index: usize, pairs: &[(String, f64)]) -> String {
     let mut text = format!("{kind} {index}");
     for (key, value) in pairs {
-        match key.ends_with("_ms") || key == "grid_cell" || key == "sky_visibility" {
+        let fraction = ["grid_cell", "sky_visibility", "probe_moves"].contains(&key.as_str());
+        match key.ends_with("_ms") || fraction {
             true => text += &format!(" {key} {value:.3}"),
             false => text += &format!(" {key} {value:.0}"),
         }
@@ -473,6 +479,8 @@ mod tests {
             },
             surfels: 3_000_000,
             sky_visibility: 0.25,
+            invalid_probes: 9,
+            probe_moves: 1.5,
             memory: Memory {
                 geometry: gpu::Memory {
                     device: 1 << 30,
@@ -516,7 +524,8 @@ mod tests {
              material_bytes 0 shadow_bytes 67108864 surfel_bytes 100663296 probe_bytes 2097152 host_bytes 24145748 vram_used_bytes 2000000000 vram_budget_bytes 15000000000 \
              moved_meshes 338 moved_transforms 12 layout 0 draws 1 late 1 call 3 compiled_surfaces 0 baked_textures 2 texture_uploaded_bytes 3145728 pending_materials 1 \
              pending_textures 2 lowered_textures 3 unseen_textures 4 unestimated_textures 5 \
-             blurred_textures 6 grid_x 40 grid_y 40 grid_z 20 grid_cell 0.375 surfels 3000000 sky_visibility 0.250\n";
+             blurred_textures 6 grid_x 40 grid_y 40 grid_z 20 grid_cell 0.375 surfels 3000000 sky_visibility 0.250 \
+             invalid_probes 9 probe_moves 1.500\n";
         assert_eq!(line("frame", 7, &frame(Some(29.0)).pairs()), expected);
         // A first frame has no period, so its line isn't the reference line with the period zeroed.
         let first = line("frame", 7, &frame(None).pairs());

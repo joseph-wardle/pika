@@ -650,6 +650,8 @@ impl Renderer {
             shadow,
             surfels: self.surfels.held,
             sky_visibility: self.probes.visibility,
+            invalid_probes: self.probes.invalid,
+            probe_moves: self.probes.moved,
             memory,
         })?;
         self.placed = fits.then_some((pending.buffers, pending.inputs));

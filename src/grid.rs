@@ -1,4 +1,5 @@
-//! The probe grid over the static scene, and its probes' sky visibility baked from the surfels.
+//! The probe grid over the static scene, and its probes' sky visibility and validity baked from
+//! the surfels.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,7 +27,8 @@ pub struct Grid {
 
 /// Fits the most cells that `PROBES` allows over the 1st to 99th percentile of the points on each
 /// axis, so a lone mesh far off, such as a backdrop kilometres wide, falls outside and reads as
-/// sky. `None` when the points span nothing.
+/// sky. Each axis has two cells at least, so no layer of probes lies in a flat scene's plane.
+/// `None` when the points span nothing.
 pub fn place(points: &[[f32; 3]]) -> Option<Grid> {
     let last = points.len().checked_sub(1)?;
     let mut lo = [0.0; 3];
@@ -43,7 +45,7 @@ pub fn place(points: &[[f32; 3]]) -> Option<Grid> {
     if longest.is_nan() || longest <= 0.0 {
         return None;
     }
-    let cells = |cell: f32| extent.map(|e| ((e / cell).ceil() as u32).max(1));
+    let cells = |cell: f32| extent.map(|e| ((e / cell).ceil() as u32).max(2));
     let fits = |cell| cells(cell).iter().map(|&n| u64::from(n)).product::<u64>() <= PROBES;
     // The smallest cell that fits, between one that may not and one that does.
     let (mut small, mut large) = (longest / PROBES as f32, longest);
@@ -118,7 +120,7 @@ struct Push {
     first: u32,
     count: u32,
     stride: u32,
-    directions: u32,
+    cell: f32,
     surfels: vk::DeviceAddress,
     starts: vk::DeviceAddress,
     members: vk::DeviceAddress,
@@ -126,6 +128,12 @@ struct Push {
     sums: vk::DeviceAddress,
     probes: vk::DeviceAddress,
 }
+
+/// `Sums` in `shaders/probe.slang`.
+const SUMS: u64 = 48;
+
+/// The steps a cell that `shaders/probe.slang` counts a probe's pushes in.
+const MOVE_STEPS: f32 = 65536.0;
 
 #[derive(PartialEq)]
 enum State {
@@ -135,13 +143,18 @@ enum State {
     Baked,
 }
 
-/// The probes' sky visibility, baked whole on the frame the surfels settle.
+/// The probes' sky visibility, baked whole on the frame the surfels settle. A probe near a surface
+/// moves out from it first, and is invalid if it still lies enclosed.
 pub struct Probes {
     // A copy of the owner's device table. The owner's device outlives this, by field order.
     device: ash::Device,
+    offset: gpu::Compute,
+    moves: gpu::Compute,
     sky: gpu::Compute,
     store: gpu::Compute,
-    /// Each probe's position, written by the host.
+    /// The grid's points, written by the host.
+    placed: Buffer,
+    /// Each probe's position, moved out, and 1 if valid.
     points: Buffer,
     sums: Buffer,
     /// L1 sky visibility at half precision.
@@ -152,6 +165,9 @@ pub struct Probes {
     state: State,
     /// The probes' mean sky visibility.
     pub visibility: f32,
+    pub invalid: u32,
+    /// The valid probes' moves summed, in cells.
+    pub moved: f32,
 }
 
 impl Probes {
@@ -159,25 +175,30 @@ impl Probes {
         let compute = |name| gpu::Compute::new(device, spirv, name, size_of::<Push>());
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
-        let addressed = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let copied =
             usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let source = vk::BufferUsageFlags::TRANSFER_SRC;
         Ok(Self {
             device: device.raw.clone(),
+            offset: compute(c"offset")?,
+            moves: compute(c"move")?,
             sky: compute(c"sky")?,
             store: compute(c"store")?,
-            points: Buffer::host(device, PROBES * 12, addressed, host)?,
-            sums: Buffer::device_local(device, PROBES * 16, copied)?,
+            placed: Buffer::host(device, PROBES * 16, source, host)?,
+            points: Buffer::device_local(device, PROBES * 16, copied)?,
+            sums: Buffer::device_local(device, PROBES * SUMS, copied)?,
             probes: Buffer::device_local(device, PROBES * 8, usage)?,
             read: Buffer::host(
                 device,
-                PROBES * 16,
+                PROBES * SUMS,
                 vk::BufferUsageFlags::TRANSFER_DST,
                 host,
             )?,
             grid: None,
             state: State::Baked,
             visibility: 0.0,
+            invalid: 0,
+            moved: 0.0,
         })
     }
 
@@ -185,6 +206,8 @@ impl Probes {
     pub fn restart(&mut self, grid: Option<Grid>) {
         self.grid = grid;
         self.visibility = 0.0;
+        self.invalid = 0;
+        self.moved = 0.0;
         self.state = match grid {
             Some(_) => State::Due,
             None => State::Baked,
@@ -208,28 +231,28 @@ impl Probes {
         };
         let count = grid.cells.iter().product::<u32>();
         let [nx, ny, _] = grid.cells.map(|n| n as usize);
-        let points = self.points.bytes();
+        let placed = self.placed.bytes();
         for p in 0..count as usize {
             let index = [p % nx, p / nx % ny, p / nx / ny];
-            let point: [f32; 3] =
-                std::array::from_fn(|a| grid.origin[a] + (index[a] as f32 + 0.5) * grid.cell);
-            points[p * 12..p * 12 + 12].copy_from_slice(gpu::bytes(&point));
+            let point: [f32; 4] = std::array::from_fn(|a| match a {
+                3 => 1.0,
+                a => grid.origin[a] + (index[a] as f32 + 0.5) * grid.cell,
+            });
+            placed[p * 16..p * 16 + 16].copy_from_slice(gpu::bytes(&point));
         }
         let d = &self.device;
-        // SAFETY: recording outside a render pass, into this device's buffer, which holds `count`.
-        unsafe { d.cmd_fill_buffer(cb, self.sums.raw, 0, count as u64 * 16, 0) };
-        let probes = 0..count;
-        let mut last = None;
-        for i in 0..DIRECTIONS {
-            let listed = surfels.list(device, cb, direction(i))?;
-            surfel::barrier(d, cb);
-            let push = |first, count, stride| self.push(&listed, first, count, stride);
-            self.sky.record(cb, std::slice::from_ref(&probes), push);
-            last = Some(listed);
+        let region = vk::BufferCopy::default().size(count as u64 * 16);
+        // SAFETY: recording outside a render pass, into this device's buffers, which hold `count`.
+        unsafe {
+            d.cmd_copy_buffer(cb, self.placed.raw, self.points.raw, &[region]);
+            d.cmd_fill_buffer(cb, self.sums.raw, 0, count as u64 * SUMS, 0);
         }
-        let Some(listed) = last else {
-            return Ok(());
-        };
+        let probes = 0..count;
+        let listed = self.sweep(device, cb, surfels, &self.offset, &probes)?;
+        surfel::barrier(d, cb);
+        let push = |first, count, stride| self.push(&listed, first, count, stride);
+        self.moves.record(cb, std::slice::from_ref(&probes), push);
+        let listed = self.sweep(device, cb, surfels, &self.sky, &probes)?;
         surfel::barrier(d, cb);
         let push = |first, count, stride| self.push(&listed, first, count, stride);
         self.store.record(cb, &[probes], push);
@@ -238,7 +261,7 @@ impl Probes {
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-        let region = vk::BufferCopy::default().size(count as u64 * 16);
+        let region = vk::BufferCopy::default().size(count as u64 * SUMS);
         // SAFETY: recording outside a render pass, between buffers of this device that fit `region`
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&summed));
@@ -254,21 +277,59 @@ impl Probes {
             return;
         };
         let count = grid.cells.iter().product::<u32>() as usize;
-        let sums = self.read.bytes()[..count * 16].as_chunks::<16>().0;
-        let seen: f64 = sums
-            .iter()
-            .map(|s| f64::from(f32::from_ne_bytes([s[0], s[1], s[2], s[3]])))
-            .sum();
+        let (mut seen, mut moved) = (0.0f64, 0.0f64);
+        self.invalid = 0;
+        for sums in self.read.bytes()[..count * SUMS as usize]
+            .as_chunks::<{ SUMS as usize }>()
+            .0
+        {
+            let words = sums.as_chunks::<4>().0;
+            let float = |i: usize| f64::from(f32::from_ne_bytes(words[i]));
+            let int = |i: usize| f64::from(i32::from_ne_bytes(words[i]));
+            seen += float(0);
+            // The lookup skips an invalid probe, so where it moved doesn't matter.
+            if u32::from_ne_bytes(words[8]) > DIRECTIONS {
+                self.invalid += 1;
+                continue;
+            }
+            let pushes = int(7).max(1.0);
+            let steps = (4..7)
+                .map(|i| (int(i) / pushes).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            moved += steps / f64::from(MOVE_STEPS) * f64::from(grid.cell);
+        }
         self.visibility = (seen / (2 * DIRECTIONS as usize * count) as f64) as f32;
+        self.moved = (moved / f64::from(grid.cell)) as f32;
         self.state = State::Baked;
     }
 
     pub fn memory(&self) -> gpu::Memory {
-        let mut memory = self.points.memory();
-        for b in [&self.sums, &self.probes, &self.read] {
+        let mut memory = self.placed.memory();
+        for b in [&self.points, &self.sums, &self.probes, &self.read] {
             memory += b.memory();
         }
         memory
+    }
+
+    /// Records `pass` along each direction, returning the last lists for the pass after.
+    fn sweep(
+        &self,
+        device: &gpu::Device,
+        cb: vk::CommandBuffer,
+        surfels: &mut Surfels,
+        pass: &gpu::Compute,
+        probes: &std::ops::Range<u32>,
+    ) -> Result<Listed, String> {
+        let mut last = None;
+        for i in 0..DIRECTIONS {
+            let listed = surfels.list(device, cb, direction(i))?;
+            surfel::barrier(&self.device, cb);
+            let push = |first, count, stride| self.push(&listed, first, count, stride);
+            pass.record(cb, std::slice::from_ref(probes), push);
+            last = Some(listed);
+        }
+        last.ok_or_else(|| "a bake along no directions".into())
     }
 
     fn push(&self, listed: &Listed, first: u32, count: u32, stride: u32) -> Push {
@@ -277,7 +338,7 @@ impl Probes {
             first,
             count,
             stride,
-            directions: DIRECTIONS,
+            cell: self.grid.map_or(0.0, |g| g.cell),
             surfels: listed.surfels,
             starts: listed.starts,
             members: listed.members,
@@ -417,9 +478,11 @@ mod tests {
     }
 
     #[test]
-    fn a_flat_scene_spends_its_probes_in_two_axes() {
+    fn a_flat_scene_spends_its_probes_in_two_axes_above_and_below_it() {
         let floor: Vec<[f32; 3]> = room(0).into_iter().map(|[x, y, _]| [x, y, 0.0]).collect();
-        assert_eq!(place(&floor).unwrap().cells, [256, 256, 1]);
+        let grid = place(&floor).unwrap();
+        assert_eq!(grid.cells, [181, 181, 2]);
+        assert!((grid.origin[2] + grid.cell).abs() < 1e-6, "{grid:?}");
         // Control: a single point spans nothing.
         assert_eq!(place(&[[1.0; 3]; 8]), None);
     }
