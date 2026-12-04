@@ -545,3 +545,9 @@ float reflection_unoccluded(float3 N, float3 L, float alpha)
     float seen = lerp(saturate(v.x), lobe_visibility(v, N), matte(alpha));
     return min(lerp(open, unoccluded(N), matte(alpha)), seen);
 }
+
+// A refracted ray passes into the room behind, which only the probes' mean visibility knows of.
+float refraction_unoccluded(float3 N)
+{
+    return saturate(sky_visibility(N).x);
+}
