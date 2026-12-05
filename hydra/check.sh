@@ -9,8 +9,9 @@ if [ -n "${HFS:-}" ]; then
     PYTHON=hython
     make -C "$ROOT/hydra" --no-print-directory HFS="$HFS" OUT="$OUT/plugin"
     flock "$ROOT/target/bake.lock" make -C "$ROOT/bake" --no-print-directory HFS="$BAKE_HFS"
-    # Houdini must not load the shell's Python packages or Qt plugins.
-    unset PYTHONPATH QT_PLUGIN_PATH
+    # Houdini must not load the shell's Python packages, Qt plugins or site packages, whose
+    # network share stalls each process 15 s when it is unreachable.
+    unset PYTHONPATH QT_PLUGIN_PATH HOUDINI_PACKAGE_DIR
     LOADER=${LD_LIBRARY_PATH:-}
     # houdini_setup_bash reads unset variables.
     set +u
