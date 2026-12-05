@@ -47,8 +47,8 @@ CACHED = {"moving": True, "lamps": False}
 REPEATED = {"receding"}
 # A render is a Houdini process of about 1 GB with a few busy threads.
 RENDERS = 8
-# A reference process holds up to 1.4 GB (Houdini 22's hython).
-REFERENCES = 16
+# A reference process holds up to 1.4 GB (Houdini 22's hython), beside check.sh's other renders.
+REFERENCES = 8
 # Pika's pixel filter (src/film.rs).
 FILTER_RADIUS = 1.5
 FILTER_SIGMA = 0.284
