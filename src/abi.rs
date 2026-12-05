@@ -175,6 +175,7 @@ pub struct CFrame {
     sun_threshold: f32,
     occlusion_distance: f32,
     dome_light_camera_visibility: bool,
+    batch: bool,
 }
 
 thread_local! {
@@ -382,25 +383,33 @@ pub unsafe extern "C" fn pika_render(
             .iter()
             // SAFETY: each tag is a NUL-terminated string.
             .map(|&t| unsafe { string(t) })
-            .collect::<Result<_, _>>()?;
-        let frame = Frame {
-            world_to_view: f.world_to_view,
-            projection: f.projection,
-            width: f.width,
-            height: f.height,
-            window,
-            clear_color: f.clear_color,
-            color: aov(&f.color, "color")?,
-            depth: aov(&f.depth, "depth")?,
-            normal: aov(&f.normal, "normal")?,
-            render_tags,
-            texture_cap: f.texture_cap,
-            shadow_pool: f.shadow_pool,
-            sun_threshold: f.sun_threshold,
-            occlusion_distance: f.occlusion_distance,
-            dome_light_camera_visibility: f.dome_light_camera_visibility,
+            .collect::<Result<Vec<_>, _>>()?;
+        let frame = || -> Result<Frame, String> {
+            Ok(Frame {
+                world_to_view: f.world_to_view,
+                projection: f.projection,
+                width: f.width,
+                height: f.height,
+                window,
+                clear_color: f.clear_color,
+                color: aov(&f.color, "color")?,
+                depth: aov(&f.depth, "depth")?,
+                normal: aov(&f.normal, "normal")?,
+                render_tags: render_tags.clone(),
+                texture_cap: f.texture_cap,
+                shadow_pool: f.shadow_pool,
+                sun_threshold: f.sun_threshold,
+                occlusion_distance: f.occlusion_distance,
+                dome_light_camera_visibility: f.dome_light_camera_visibility,
+            })
         };
-        let done = lock(handle)?.render(frame)?;
+        let mut renderer = lock(handle)?;
+        renderer.stats.calls += 1;
+        let mut done = renderer.render(frame()?)?;
+        // husk and usdrecord ask again only every 100 ms.
+        while f.batch && !done && renderer.settled() {
+            done = renderer.render(frame()?)?;
+        }
         // SAFETY: the delegate passes room for one value.
         unsafe { *converged = done };
         Ok(())

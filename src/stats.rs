@@ -21,6 +21,8 @@ pub struct Stats {
     pub frames: Vec<Frame>,
     /// Built-in shaders slangc compiled for this session. The cache answered for the rest.
     pub compiled_shaders: usize,
+    /// The host's render calls so far.
+    pub calls: u64,
 }
 
 /// From the delegate's `Update` to its `CommitResources`, including Hydra's own pulls.
@@ -49,6 +51,8 @@ pub struct Recorded {
     pub transforms: usize,
     /// Placed one call later than it was drawn.
     pub late: bool,
+    /// The host's render call it was drawn in, counted from 1.
+    pub call: u64,
 }
 
 /// `record`'s time in named parts, with the CPU time from each lap to the next.
@@ -113,6 +117,7 @@ impl Stats {
             syncs: Vec::new(),
             frames: Vec::new(),
             compiled_shaders: 0,
+            calls: 0,
         };
         if let Ok(path) = std::env::var("PIKA_STATS") {
             let file = File::create(&path)
@@ -321,6 +326,7 @@ impl Frame {
             ("layout", u64::from(r.update.layout)),
             ("draws", u64::from(r.update.draws)),
             ("late", u64::from(r.late)),
+            ("call", r.call),
             ("compiled_surfaces", s.compiled as u64),
             ("baked_textures", s.baked as u64),
             ("texture_uploaded_bytes", s.loaded),
@@ -413,6 +419,7 @@ mod tests {
                 moved: 338,
                 transforms: 12,
                 late: true,
+                call: 3,
             },
             times: Times {
                 wait: ms(5.25),
@@ -467,7 +474,7 @@ mod tests {
              shadow_pages_held 256 shadow_pages_wanted 300 shadow_pages_drawn 12 shadow_pages_live 5 shadow_draws 9000 \
              shadow_triangles 400000 geometry_bytes 1073741824 view_bytes 40000 target_bytes 14000000 \
              material_bytes 0 shadow_bytes 67108864 host_bytes 22048592 vram_used_bytes 2000000000 vram_budget_bytes 15000000000 \
-             moved_meshes 338 moved_transforms 12 layout 0 draws 1 late 1 compiled_surfaces 0 baked_textures 2 texture_uploaded_bytes 3145728 pending_materials 1 \
+             moved_meshes 338 moved_transforms 12 layout 0 draws 1 late 1 call 3 compiled_surfaces 0 baked_textures 2 texture_uploaded_bytes 3145728 pending_materials 1 \
              pending_textures 2 lowered_textures 3 unseen_textures 4 unestimated_textures 5 \
              blurred_textures 6\n";
         assert_eq!(line("frame", 7, &frame(Some(29.0)).pairs()), expected);
@@ -490,6 +497,7 @@ mod tests {
             syncs: Vec::new(),
             frames: vec![frame(None), frame(Some(29.0))],
             compiled_shaders: 0,
+            calls: 0,
         };
         let get = |stats: &Stats, key: &str| {
             (stats.host().into_iter())
@@ -533,6 +541,7 @@ mod tests {
             syncs: Vec::new(),
             frames: vec![frame(None), frame(Some(29.0)), frame(Some(31.0))],
             compiled_shaders: 0,
+            calls: 0,
         };
         let summary = stats.summary();
         assert!(
