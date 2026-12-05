@@ -251,18 +251,35 @@ impl Renderer {
         };
         let device_name = format!("{}, validation {validation}", instance.devices[index].name);
         let dump = output("PIKA_STORE_DUMP")?;
-        let stats = Stats::new(&device_name)?;
+        let mut stats = Stats::new(&device_name)?;
         let device = instance.open(index)?;
-        let mesh = shader::compile("mesh")?;
-        let cull = shader::compile("cull")?;
-        let subdiv = shader::compile("subdiv")?;
-        let smooth = shader::compile("smooth")?;
-        let tangent = shader::compile("tangent")?;
-        let shadow = shader::compile("shadow")?;
-        let film = shader::compile("film")?;
-        let dome = shader::compile("dome")?;
-        let sky = shader::compile("sky")?;
-        let occlusion = shader::compile("occlusion")?;
+        let (
+            [
+                mesh,
+                cull,
+                subdiv,
+                smooth,
+                tangent,
+                shadow,
+                film,
+                dome,
+                sky,
+                occlusion,
+            ],
+            compiled,
+        ) = shader::builtins([
+            "mesh",
+            "cull",
+            "subdiv",
+            "smooth",
+            "tangent",
+            "shadow",
+            "film",
+            "dome",
+            "sky",
+            "occlusion",
+        ])?;
+        stats.compiled_shaders = compiled;
         let bake = Bake::new()?;
         Ok(Self {
             store: Store::new(),
