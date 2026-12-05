@@ -8,11 +8,16 @@ usdrecord needs a display.
 
 import collections
 import concurrent.futures
+import glob
+import hashlib
+import io
 import math
 import os
+import pickle
 import shutil
 import subprocess
 import sys
+import zlib
 
 import MaterialX as mx
 import numpy as np
@@ -21,6 +26,10 @@ from pxr import CameraUtil, Gf, Sdf, Tf, Usd, UsdGeom, UsdImagingGL, UsdLux, Usd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCENES = os.path.join(ROOT, "hydra", "images")
+# References kept between runs, one per scene and host.
+STORE = os.path.join(ROOT, "target", "references")
+# Cheap, so every run casts it again to compare with the one stored.
+RECAST = "facing.usda"
 SETTINGS = "/render/settings"
 LAYERS = ("settings.usda", "light.usda")
 # The delegate's default.
@@ -2032,6 +2041,85 @@ def references(scene, width, height, host):
     return out
 
 
+def stored_references(scene, width, height, host):
+    """`references` and whether the store held them. An entry is named for everything the cast
+    reads, so none can go stale."""
+    slot = hashlib.sha256(repr((width, height, host, sys.executable, sys.version, mx.getVersionString(),
+                                np.__version__, oiio.__version__, Usd.GetVersion(),
+                                os.environ["MATERIALX"])).encode()).hexdigest()[:12]
+    files = hashlib.sha256()
+    paths = glob.glob(os.path.join(SCENES, "*")) + glob.glob(os.path.join(ROOT, "bake", "fixtures", "*"))
+    for path in sorted(p for p in paths + [os.path.abspath(__file__)] if os.path.isfile(p)):
+        with open(path, "rb") as f:
+            data = f.read()
+        files.update(f"{os.path.relpath(path, ROOT)} {len(data)}\n".encode() + data)
+    prefix = f"{os.path.basename(scene)[:-5]}.{slot}."
+    path = os.path.join(STORE, prefix + files.hexdigest()[:16])
+    try:
+        with open(path, "rb") as f:
+            return unpack(f.read()), True
+    except (OSError, EOFError, KeyError, pickle.UnpicklingError, zlib.error):
+        pass
+    out = references(scene, width, height, host)
+    os.makedirs(STORE, exist_ok=True)
+    temporary = f"{path}.{os.getpid()}"
+    with open(temporary, "wb") as f:
+        f.write(pack(out))
+    os.replace(temporary, path)
+    for old in glob.glob(os.path.join(STORE, glob.escape(prefix) + "*")):
+        if old != path and "." not in os.path.basename(old)[len(prefix):]:
+            os.remove(old)
+    return out, False
+
+
+def pack(value):
+    """Each distinct array once, since most controls leave a scene's image as it was."""
+    arrays = {}
+
+    class Pickler(pickle.Pickler):
+        def persistent_id(self, obj):
+            if not isinstance(obj, np.ndarray):
+                return None
+            digest = hashlib.sha256(f"{obj.dtype} {obj.shape}".encode() + obj.tobytes()).hexdigest()
+            arrays[digest] = obj
+            return digest
+
+    body = io.BytesIO()
+    Pickler(body, protocol=5).dump(value)
+    return zlib.compress(pickle.dumps((arrays, body.getvalue()), protocol=5), 1)
+
+
+def unpack(data):
+    arrays, body = pickle.loads(zlib.decompress(data))
+
+    class Unpickler(pickle.Unpickler):
+        def persistent_load(self, digest):
+            # Copied, as a fresh cast's controls hold arrays of their own.
+            return arrays[digest].copy()
+
+    return Unpickler(io.BytesIO(body)).load()
+
+
+def same(a, b):
+    if isinstance(a, dict):
+        return isinstance(b, dict) and a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, np.ndarray):
+        return (isinstance(b, np.ndarray) and a.shape == b.shape
+                and np.array_equal(a, b, equal_nan=a.dtype.kind == "f"))
+    return a == b
+
+
+def recast(size):
+    """A stored reference is the one a fresh cast gives, and its frames swapped are not."""
+    scene = os.path.join(SCENES, RECAST)
+    stored, _ = stored_references(scene, *size, usdrecord_host())
+    fresh = references(scene, *size, usdrecord_host())
+    failures = [] if same(stored, fresh) else [f"{RECAST}'s stored reference differs from a fresh cast"]
+    if same(dict(zip(stored, reversed(stored.values()))), fresh):
+        failures.append(f"the control '{RECAST}'s frames swapped' matches a fresh cast")
+    return failures
+
+
 def differs(stage, host):
     """Whether `host`'s reference can differ from husk's at the same size."""
     prims = list(stage.Traverse())
@@ -2102,7 +2190,7 @@ def main():
         # The pool forks at its first job, which must be before the render threads start.
         compute.submit(len, scenes).result()
         husked = scenes if shutil.which("husk") else []
-        refs = {s: compute.submit(references, s, *sizes[s], HUSK) for s in husked}
+        refs = {s: compute.submit(stored_references, s, *sizes[s], HUSK) for s in husked}
         husks = {s: render.submit(husk, s, out, times(stages[s])) for s in husked}
         again = os.path.join(out, "again")
         os.makedirs(again, exist_ok=True)
@@ -2118,7 +2206,7 @@ def main():
             shape = next(iter(job.result()[0].values()))["color"].shape
             if (s not in refs or shape[:2] != sizes[s][::-1] or differs(stages[s], host)
                     or os.path.basename(s)[:-5] in CAMERA_LIT):
-                recorded[s, host] = compute.submit(references, s, shape[1], shape[0], host)
+                recorded[s, host] = compute.submit(stored_references, s, shape[1], shape[0], host)
         failures = []
         changed = set()
         for s in scenes:
@@ -2126,7 +2214,7 @@ def main():
             if s in husks:
                 renders, log = husks[s].result()
                 print(f"{name} in husk ({log}):")
-                f, c = check(name, renders, refs[s].result(), ["color", "depth", "normal"])
+                f, c = check(name, renders, refs[s].result()[0], ["color", "depth", "normal"])
                 failures += f + warned(log, name, CAPPED.get(name, 0), budget_warnings(name), POOLED.get(name, 0))
                 frames = stats(log.replace(".husk.log", ".husk.stats"))
                 failures += blurred(frames, name) + cached(frames, name)
@@ -2137,9 +2225,12 @@ def main():
                 renders, log = records[s, host].result()
                 label = "usdrecord, the sky shown" if host.shows_sky else "usdrecord"
                 print(f"{name} in {label} ({log}):")
-                reference = (recorded.get((s, host)) or refs[s]).result()
+                reference = (recorded.get((s, host)) or refs[s]).result()[0]
                 failures += check(f"{name} ({label})", renders, reference, ["color"])[0]
                 failures += warned(log, f"{name} ({label})", 0, budget_warnings(name), 0)
+        jobs = list(refs.values()) + list(recorded.values())
+        print(f"references: {sum(j.result()[1] for j in jobs)} of {len(jobs)} from {STORE}")
+    failures += recast(sizes[os.path.join(SCENES, RECAST)])
     # Some controls change only depth or normals, which only husk's images hold.
     for control in CONTROLS if husked else []:
         if control not in changed:
