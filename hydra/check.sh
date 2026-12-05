@@ -89,6 +89,16 @@ redundant() {
         if ($i == "mesh_redundant_bytes") print $(i + 1) }' "$1"
 }
 
+# Still samples past the first that started a host call: husk asks again only every 100 ms.
+waited() {
+    awk '/^frame /{ s = 0; for (i = 3; i < NF; i += 2) {
+            if ($i == "sample") s = $(i + 1)
+            if ($i == "call") c = $(i + 1) }
+        if (s > 0 && c != last) n++
+        last = c }
+        END { print n + 0 }' "$1"
+}
+
 pending() {
     awk '/^frame /{ for (i = 3; i < NF; i += 2) if ($i == "pending_materials") {
             if (!seen) first = $(i + 1); seen = 1; last = $(i + 1) } }
@@ -232,5 +242,15 @@ cat "$OUT/images.log"
 for log in "$OUT"/images/*.log; do
     clean "$(basename "$log" .log)" "$log"
 done
+if [ -n "${HFS:-}" ]; then
+    stats=("$OUT"/images/*.husk.stats)
+    for f in "${stats[@]}"; do
+        n=$(waited "$f")
+        [ "$n" = 0 ] || fail "$(basename "$f" .husk.stats): $n still samples waited on husk"
+    done
+    # Control: every frame a call of its own must fail.
+    [ "$(waited <(awk '/^frame /{ sub(/ call [0-9]+ /, " call " NR " ") } 1' "${stats[0]}"))" != 0 ] ||
+        fail "the control failed: still samples that each waited on husk were not counted"
+fi
 
 [ $failed -eq 0 ] && echo "PASS" || exit 1
