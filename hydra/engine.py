@@ -10,6 +10,7 @@ Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 import glob
 import math
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -347,6 +348,32 @@ def dark(sealed, holed, fbo):
     print(f"engine: the sealed box is {level:.2f} of 255 inside, the holed one {lit:.2f}")
 
 
+def baked(path, fbo):
+    """A fresh session's probes, as PIKA_PROBES writes them."""
+    with tempfile.NamedTemporaryFile(suffix=".probes") as f:
+        os.environ["PIKA_PROBES"] = f.name
+        engine, stage, params = scene(path)
+        converge(engine, stage, params, fbo)
+        del engine
+        del os.environ["PIKA_PROBES"]
+        return f.read()
+
+
+def repeats(partitions, fbo):
+    """Two sessions bake the same probes to the bit, though the surfels' order in a list is not."""
+    first, second = baked(partitions, fbo), baked(partitions, fbo)
+    if not first:
+        sys.exit("engine: no probes were baked")
+    if first != second:
+        sys.exit("engine: two sessions baked different probes")
+    head, row, rest = first.split(b"\n", 2)
+    x, others = row.split(b" ", 1)
+    step = struct.unpack("<f", struct.pack("<i", struct.unpack("<i", struct.pack("<f", float(x)))[0] + 1))[0]
+    if b"\n".join([head, f"{step!r} ".encode() + others, rest]) == first:
+        sys.exit("engine: the control failed: a probe moved a float step baked the same")
+    print(f"engine: two sessions baked the same {len(first.splitlines()) - 1} probes")
+
+
 def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
@@ -438,6 +465,7 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     captures(floor, floors, fbo)
     sees(box, lidless, partitions, fbo)
     dark(sealed, holed, fbo)
+    repeats(partitions, fbo)
 
 
 if __name__ == "__main__":
