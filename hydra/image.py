@@ -27,8 +27,9 @@ from pxr import CameraUtil, Gf, Sdf, Tf, Usd, UsdGeom, UsdImagingGL, UsdLux, Usd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCENES = os.path.join(ROOT, "hydra", "images")
-# References kept between runs, one per scene and host.
+# References kept between runs, the `KEPT` each scene and host read last, so branches stay warm.
 STORE = os.path.join(ROOT, "target", "references")
+KEPT = 4
 # Cheap, so every run casts it again to compare with the one stored.
 RECAST = "facing.usda"
 SETTINGS = "/render/settings"
@@ -2153,7 +2154,9 @@ def stored_references(scene, width, height, host, log):
     prefix = path[:path.rindex(".") + 1]
     try:
         with open(path, "rb") as f:
-            return unpack(f.read()), True
+            out = unpack(f.read())
+        os.utime(path)
+        return out, True
     except (OSError, EOFError, KeyError, pickle.UnpicklingError, zlib.error):
         pass
     out = references(scene, width, height, host, log)
@@ -2162,9 +2165,10 @@ def stored_references(scene, width, height, host, log):
     with open(temporary, "wb") as f:
         f.write(pack(out))
     os.replace(temporary, path)
-    for old in glob.glob(os.path.join(STORE, glob.escape(prefix) + "*")):
-        if old != path and "." not in os.path.basename(old)[len(prefix):]:
-            os.remove(old)
+    kept = [p for p in glob.glob(os.path.join(STORE, glob.escape(prefix) + "*"))
+            if "." not in os.path.basename(p)[len(prefix):]]
+    for old in sorted(kept, key=os.path.getmtime, reverse=True)[KEPT:]:
+        os.remove(old)
     return out, False
 
 
