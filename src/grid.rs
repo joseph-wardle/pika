@@ -2,6 +2,7 @@
 //! the surfels.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use ash::vk;
 
@@ -15,6 +16,12 @@ use crate::surfel::{self, Listed, Square, Surfels};
 const PROBES: u64 = 1 << 16;
 /// Directions a bake lists the surfels along, each sampled both ways, a hypothesis to measure.
 const DIRECTIONS: u32 = 64;
+/// A bake's steps: the offset pass along each direction, then the sky pass along each.
+const STEPS: u32 = 2 * DIRECTIONS;
+/// A bake's GPU time a frame while anything changes. ALab's takes 65 ms in all.
+pub const MOVING: Duration = Duration::from_millis(4);
+/// While the view and scene hold still.
+pub const PAUSED: Duration = Duration::from_millis(30);
 
 /// Cubic cells, with a probe at each centre.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -176,13 +183,24 @@ fn summed(read: &[u8], grid: Grid) -> impl Iterator<Item = Summed> + '_ {
 #[derive(PartialEq)]
 enum State {
     Due,
+    /// Recorded up to this step, in frames so far.
+    Baking(u32),
     /// Recorded, with the sums still to read.
     Reading,
     Baked,
 }
 
-/// The probes' sky visibility, baked whole on the frame the surfels settle. A probe near a surface
-/// moves out from it first, and is invalid if it still lies enclosed.
+/// What shading reads.
+struct Set {
+    /// Each probe's position, moved out, and 1 if valid.
+    points: Buffer,
+    /// L1 sky visibility at half precision.
+    probes: Buffer,
+}
+
+/// The probes' sky visibility, baked in slices over frames once the surfels settle, while the
+/// last whole bake shades. A probe near a surface moves out from it first, and is invalid if it
+/// still lies enclosed.
 pub struct Probes {
     // A copy of the owner's device table. The owner's device outlives this, by field order.
     device: ash::Device,
@@ -192,17 +210,19 @@ pub struct Probes {
     store: gpu::Compute,
     /// The grid's points, written by the host.
     placed: Buffer,
-    /// Each probe's position, moved out, and 1 if valid.
-    points: Buffer,
     sums: Buffer,
-    /// L1 sky visibility at half precision.
-    probes: Buffer,
     /// The sums, read back for the stats.
     read: Buffer,
+    /// The last whole bake's, of `baked`.
+    shown: Set,
+    /// The bake in progress writes these, then swaps them with `shown`.
+    next: Set,
     grid: Option<Grid>,
-    /// The grid the probes hold, which shading reads until the next bake overwrites them.
     baked: Option<Grid>,
     state: State,
+    /// The steps the last frame recorded, and the GPU time a step took when last measured.
+    recorded: u32,
+    per_step: Option<Duration>,
     /// The probes' mean sky visibility.
     pub visibility: f32,
     pub invalid: u32,
@@ -218,6 +238,12 @@ impl Probes {
         let copied =
             usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
         let source = vk::BufferUsageFlags::TRANSFER_SRC;
+        let set = || -> Result<Set, String> {
+            Ok(Set {
+                points: Buffer::device_local(device, PROBES * 16, copied)?,
+                probes: Buffer::device_local(device, PROBES * 8, usage)?,
+            })
+        };
         Ok(Self {
             device: device.raw.clone(),
             offset: compute(c"offset")?,
@@ -225,25 +251,27 @@ impl Probes {
             sky: compute(c"sky")?,
             store: compute(c"store")?,
             placed: Buffer::host(device, PROBES * 16, source, host)?,
-            points: Buffer::device_local(device, PROBES * 16, copied)?,
             sums: Buffer::device_local(device, PROBES * SUMS, copied)?,
-            probes: Buffer::device_local(device, PROBES * 8, usage)?,
             read: Buffer::host(
                 device,
                 PROBES * SUMS,
                 vk::BufferUsageFlags::TRANSFER_DST,
                 host,
             )?,
+            shown: set()?,
+            next: set()?,
             grid: None,
             baked: None,
             state: State::Baked,
+            recorded: 0,
+            per_step: None,
             visibility: 0.0,
             invalid: 0,
             moved: 0.0,
         })
     }
 
-    /// Bakes `grid` once the surfels settle.
+    /// Bakes `grid` once the surfels settle, dropping a bake in progress.
     pub fn restart(&mut self, grid: Option<Grid>) {
         self.grid = grid;
         if grid.is_none() {
@@ -263,16 +291,81 @@ impl Probes {
         self.state == State::Baked
     }
 
-    /// Records the bake if one is due and the surfels have settled, outside a render pass.
+    /// Records the next slice of the bake, outside a render pass: steps of about `budget` in all,
+    /// at the last time measured, and at least one.
     pub fn bake(
         &mut self,
         device: &gpu::Device,
         cb: vk::CommandBuffer,
         surfels: &mut Surfels,
+        budget: Duration,
     ) -> Result<(), String> {
-        let (State::Due, Some(grid), true) = (&self.state, self.grid, surfels.settled()) else {
+        self.recorded = 0;
+        let Some(grid) = self.grid else {
             return Ok(());
         };
+        let first = match self.state {
+            State::Due if surfels.settled() => {
+                self.start(cb, grid);
+                0
+            }
+            State::Baking(step) => step,
+            _ => return Ok(()),
+        };
+        let steps = self
+            .per_step
+            .map_or(1, |t| budget.div_duration_f64(t) as u32);
+        let last = STEPS.min(first + steps.max(1));
+        let d = &self.device;
+        let count = grid.cells.iter().product::<u32>();
+        let probes = 0..count;
+        // The slices before, in frames before.
+        surfel::barrier(d, cb);
+        for step in first..last {
+            if step == DIRECTIONS {
+                let push = |first, count, stride| self.push(None, first, count, stride);
+                self.moves.record(cb, std::slice::from_ref(&probes), push);
+                surfel::barrier(d, cb);
+            }
+            let pass = if step < DIRECTIONS {
+                &self.offset
+            } else {
+                &self.sky
+            };
+            let listed = surfels.list(device, cb, direction(step % DIRECTIONS))?;
+            surfel::barrier(d, cb);
+            let push = |first, count, stride| self.push(Some(&listed), first, count, stride);
+            pass.record(cb, std::slice::from_ref(&probes), push);
+            surfel::barrier(d, cb);
+        }
+        self.recorded = last - first;
+        if last < STEPS {
+            self.state = State::Baking(last);
+            return Ok(());
+        }
+        let push = |first, count, stride| self.push(None, first, count, stride);
+        self.store.record(cb, &[probes], push);
+        let summed = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            )
+            .dst_access_mask(
+                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
+            )];
+        let region = vk::BufferCopy::default().size(u64::from(count) * SUMS);
+        // SAFETY: recording outside a render pass, between buffers of this device that fit `region`
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&summed));
+            d.cmd_copy_buffer(cb, self.sums.raw, self.read.raw, &[region]);
+        }
+        self.state = State::Reading;
+        Ok(())
+    }
+
+    /// Records the grid's points into `next` and clears the sums.
+    fn start(&mut self, cb: vk::CommandBuffer, grid: Grid) {
         let count = grid.cells.iter().product::<u32>();
         let [nx, ny, _] = grid.cells.map(|n| n as usize);
         let placed = self.placed.bytes();
@@ -285,50 +378,25 @@ impl Probes {
             placed[p * 16..p * 16 + 16].copy_from_slice(gpu::bytes(&point));
         }
         let d = &self.device;
-        let region = vk::BufferCopy::default().size(count as u64 * 16);
-        // Shading in the frames before may still read the probes.
+        let region = vk::BufferCopy::default().size(u64::from(count) * 16);
+        // Shading in the frames before may still read `next`, shown until the last swap.
         let read = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-            .dst_stage_mask(
-                vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            )];
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)];
         // SAFETY: recording outside a render pass, into this device's buffers, which hold `count`.
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&read));
-            d.cmd_copy_buffer(cb, self.placed.raw, self.points.raw, &[region]);
-            d.cmd_fill_buffer(cb, self.sums.raw, 0, count as u64 * SUMS, 0);
+            d.cmd_copy_buffer(cb, self.placed.raw, self.next.points.raw, &[region]);
+            d.cmd_fill_buffer(cb, self.sums.raw, 0, u64::from(count) * SUMS, 0);
         }
-        let probes = 0..count;
-        let listed = self.sweep(device, cb, surfels, &self.offset, &probes)?;
-        surfel::barrier(d, cb);
-        let push = |first, count, stride| self.push(&listed, first, count, stride);
-        self.moves.record(cb, std::slice::from_ref(&probes), push);
-        let listed = self.sweep(device, cb, surfels, &self.sky, &probes)?;
-        surfel::barrier(d, cb);
-        let push = |first, count, stride| self.push(&listed, first, count, stride);
-        self.store.record(cb, &[probes], push);
-        let summed = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(
-                vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            )
-            .dst_access_mask(
-                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
-            )];
-        let region = vk::BufferCopy::default().size(count as u64 * SUMS);
-        // SAFETY: recording outside a render pass, between buffers of this device that fit `region`
-        unsafe {
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&summed));
-            d.cmd_copy_buffer(cb, self.sums.raw, self.read.raw, &[region]);
-        }
-        self.baked = Some(grid);
-        self.state = State::Reading;
-        Ok(())
     }
 
-    /// Reads a bake's sums after the frame's wait, returning whether there was one.
-    pub fn read(&mut self) -> bool {
+    /// Takes the GPU time `spent` on the frame's slice after its wait, then reads a whole bake's
+    /// sums and shows it, returning whether there was one.
+    pub fn read(&mut self, spent: Duration) -> bool {
+        if self.recorded > 0 {
+            self.per_step = Some(spent / self.recorded);
+        }
         let (State::Reading, Some(grid)) = (&self.state, self.grid) else {
             return false;
         };
@@ -351,6 +419,8 @@ impl Probes {
         let count = grid.cells.iter().product::<u32>();
         self.visibility = (seen / f64::from(count)) as f32;
         self.moved = (moved / f64::from(grid.cell)) as f32;
+        std::mem::swap(&mut self.shown, &mut self.next);
+        self.baked = Some(grid);
         self.state = State::Baked;
         true
     }
@@ -384,40 +454,23 @@ impl Probes {
             cell: grid.cell,
             cells: grid.cells,
             padding: 0,
-            points: self.points.address,
-            probes: self.probes.address,
+            points: self.shown.points.address,
+            probes: self.shown.probes.address,
         }
     }
 
     pub fn memory(&self) -> gpu::Memory {
         let mut memory = self.placed.memory();
-        for b in [&self.points, &self.sums, &self.probes, &self.read] {
+        let sets = [&self.shown, &self.next].map(|s| [&s.points, &s.probes]);
+        for b in sets.into_iter().flatten().chain([&self.sums, &self.read]) {
             memory += b.memory();
         }
         memory
     }
 
-    /// Records `pass` along each direction, returning the last lists for the pass after.
-    fn sweep(
-        &self,
-        device: &gpu::Device,
-        cb: vk::CommandBuffer,
-        surfels: &mut Surfels,
-        pass: &gpu::Compute,
-        probes: &std::ops::Range<u32>,
-    ) -> Result<Listed, String> {
-        let mut last = None;
-        for i in 0..DIRECTIONS {
-            let listed = surfels.list(device, cb, direction(i))?;
-            surfel::barrier(&self.device, cb);
-            let push = |first, count, stride| self.push(&listed, first, count, stride);
-            pass.record(cb, std::slice::from_ref(probes), push);
-            last = Some(listed);
-        }
-        last.ok_or_else(|| "a bake along no directions".into())
-    }
-
-    fn push(&self, listed: &Listed, first: u32, count: u32, stride: u32) -> Push {
+    /// `listed` for a pass along a direction.
+    fn push(&self, listed: Option<&Listed>, first: u32, count: u32, stride: u32) -> Push {
+        let listed = listed.copied().unwrap_or_default();
         Push {
             square: listed.square,
             first,
@@ -427,9 +480,9 @@ impl Probes {
             surfels: listed.surfels,
             starts: listed.starts,
             members: listed.members,
-            points: self.points.address,
+            points: self.next.points.address,
             sums: self.sums.address,
-            probes: self.probes.address,
+            probes: self.next.probes.address,
         }
     }
 }

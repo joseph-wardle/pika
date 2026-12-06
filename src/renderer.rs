@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 
@@ -164,6 +164,8 @@ pub struct Renderer {
     surfels: Surfels,
     geometry: Geometry,
     grid: Option<Grid>,
+    /// The render tags `grid` was placed under.
+    grid_tags: Vec<String>,
     device: gpu::Device<'static>,
     pub device_name: String,
     /// `PIKA_STORE_DUMP`, for the fixture checks. Writing it changes nothing about rendering.
@@ -312,6 +314,7 @@ impl Renderer {
             surfels: Surfels::new(&device, &surfel.spirv, &lists.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
             grid: None,
+            grid_tags: Vec::new(),
             device,
             device_name,
             dump,
@@ -362,10 +365,8 @@ impl Renderer {
             self.collect(pending, &buffers, &mut aovs)?;
         }
         let placed = self.placed.as_ref();
-        let unchanged = moved == Moved::default()
-            && placed == Some(&(buffers, inputs.clone()))
-            && self.shade.settled()
-            && self.probes.settled();
+        let paused = moved == Moved::default() && placed == Some(&(buffers, inputs.clone()));
+        let unchanged = paused && self.shade.settled() && self.probes.settled();
         if unchanged && self.film.converged() {
             return Ok(true);
         }
@@ -374,7 +375,8 @@ impl Renderer {
 
         let start = Instant::now();
         let mut laps = stats::Laps::start();
-        if moved.statics {
+        if moved.statics || inputs.render_tags != self.grid_tags {
+            self.grid_tags.clone_from(&inputs.render_tags);
             let statics = grid::statics(&self.store, &inputs.render_tags);
             self.grid = grid::place(&grid::points(&self.store, &statics));
             (self.surfels).restart(self.grid, statics.into_keys().collect());
@@ -409,7 +411,8 @@ impl Renderer {
         (self.surfels).capture(&self.device, cb, &self.geometry, addresses.as_ref())?;
         self.commands.mark("surfels")?;
         laps.lap("surfels");
-        (self.probes).bake(&self.device, cb, &mut self.surfels)?;
+        let budget = if paused { grid::PAUSED } else { grid::MOVING };
+        (self.probes).bake(&self.device, cb, &mut self.surfels, budget)?;
         self.commands.mark("probes")?;
         laps.lap("probes");
         let footprints = (self.geometry).footprints(&camera.view_projection, [w, h]);
@@ -592,7 +595,9 @@ impl Renderer {
         let target = (self.target.as_mut()).ok_or("a frame is pending without its target")?;
         let times = self.commands.wait()?;
         self.surfels.read();
-        if let (true, Some((path, file))) = (self.probes.read(), &mut self.probe_dump) {
+        let spent = times.spans.iter().find(|(label, _)| *label == "probes");
+        let baked = self.probes.read(spent.map_or(Duration::ZERO, |(_, t)| *t));
+        if let (true, Some((path, file))) = (baked, &mut self.probe_dump) {
             file.write_all(self.probes.text().as_bytes())
                 .map_err(|e| format!("cannot write PIKA_PROBES file {path}: {e}"))?;
         }

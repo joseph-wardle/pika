@@ -340,7 +340,7 @@ pub const NONE: u32 = u32::MAX;
 
 /// The square of lists across a direction. Must match `Square` in `shaders/square.slang`.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Square {
     direction: [f32; 3],
     pixel: f32,
@@ -379,7 +379,7 @@ pub struct Along {
 }
 
 /// Lists recorded along a direction, for the passes after them.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Listed {
     pub square: Square,
     pub surfels: vk::DeviceAddress,
