@@ -314,7 +314,7 @@ impl Probes {
         };
         let steps = self
             .per_step
-            .map_or(1, |t| budget.div_duration_f64(t) as u32);
+            .map_or(1, |t| (budget.div_duration_f64(t) as u32).min(STEPS));
         let last = STEPS.min(first + steps.max(1));
         let d = &self.device;
         let count = grid.cells.iter().product::<u32>();
@@ -348,17 +348,19 @@ impl Probes {
         let summed = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(
-                vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            )
-            .dst_access_mask(
-                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
-            )];
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+        let copied = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
         let region = vk::BufferCopy::default().size(u64::from(count) * SUMS);
         // SAFETY: recording outside a render pass, between buffers of this device that fit `region`
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&summed));
             d.cmd_copy_buffer(cb, self.sums.raw, self.read.raw, &[region]);
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&copied));
         }
         self.state = State::Reading;
         Ok(())
@@ -379,13 +381,8 @@ impl Probes {
         }
         let d = &self.device;
         let region = vk::BufferCopy::default().size(u64::from(count) * 16);
-        // Shading in the frames before may still read `next`, shown until the last swap.
-        let read = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)];
         // SAFETY: recording outside a render pass, into this device's buffers, which hold `count`.
         unsafe {
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&read));
             d.cmd_copy_buffer(cb, self.placed.raw, self.next.points.raw, &[region]);
             d.cmd_fill_buffer(cb, self.sums.raw, 0, u64::from(count) * SUMS, 0);
         }
