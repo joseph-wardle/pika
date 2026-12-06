@@ -38,6 +38,10 @@ MOVED = LAYER * 0.4
 MOVING = 0.01
 # The sealed box's mean inside, in 8-bit levels.
 SEALED = 1
+# src/grid.rs STEPS, a bake's steps.
+STEPS = 128
+# Calls a converged still is rendered again, which must draw nothing.
+STILL = 8
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
 # 8-bit levels.
 ROUGHNESS = 0.45
@@ -374,6 +378,52 @@ def repeats(partitions, fbo):
     print(f"engine: two sessions baked the same {len(first.splitlines()) - 1} probes")
 
 
+def bake_steps(path, fbo, edit=None):
+    """Each frame's bake steps in a fresh session until it converges, with `edit(stage, params)`
+    made after the first frame that bakes, and the session."""
+    engine, stage, params = scene(path)
+    steps = []
+    deadline = time.monotonic() + PATIENCE
+    while True:
+        frame(engine, stage, params, fbo)
+        steps.append(int(engine.GetRenderStats()["probe_steps"]))
+        if edit and steps[-1]:
+            edit(stage, params)
+            edit = None
+        if engine.IsConverged():
+            return steps, (engine, stage, params)
+        if time.monotonic() > deadline:
+            sys.exit(f"engine: the bake did not converge in {PATIENCE} s")
+
+
+def nudged(stage, params):
+    attribute = UsdGeom.Mesh(stage.GetPrimAtPath("/world/walls")).GetPointsAttr()
+    attribute.Set([p + Gf.Vec3f(0, 0, 0.01) for p in attribute.Get()])
+
+
+def guides(stage, params):
+    params.showGuides = True
+
+
+def slices(partitions, fbo):
+    """A still view's bake runs once, one untimed step then the rest in the budget, and then draws
+    nothing. A static mesh moved or the render tags changed mid-bake starts it again. The scene is
+    too small for the budget to split the rest."""
+    steps, (engine, stage, params) = bake_steps(partitions, fbo)
+    if [s for s in steps if s] != [1, STEPS - 1]:
+        sys.exit(f"engine: a still bake took {steps} steps a frame, not 1 then {STEPS - 1}")
+    drawn = engine.GetRenderStats()["frames"]
+    for _ in range(STILL):
+        frame(engine, stage, params, fbo)
+    if not engine.IsConverged() or engine.GetRenderStats()["frames"] != drawn:
+        sys.exit("engine: a converged still bake drew again")
+    for name, edit in (("a static mesh moved", nudged), ("guides shown", guides)):
+        restarted, _ = bake_steps(partitions, fbo, edit)
+        if sum(restarted) <= STEPS:
+            sys.exit(f"engine: the control failed: with {name} mid-bake, it took {sum(restarted)} steps")
+    print(f"engine: a still bake took 1 step then {STEPS - 1}, then drew nothing")
+
+
 def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
@@ -466,6 +516,7 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     sees(box, lidless, partitions, fbo)
     dark(sealed, holed, fbo)
     repeats(partitions, fbo)
+    slices(partitions, fbo)
 
 
 if __name__ == "__main__":
