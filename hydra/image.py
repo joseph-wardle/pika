@@ -8,6 +8,7 @@ usdrecord needs a display.
 
 import collections
 import concurrent.futures
+import functools
 import glob
 import hashlib
 import io
@@ -2128,9 +2129,9 @@ def references(scene, width, height, host, log):
     return out
 
 
-def stored_references(scene, width, height, host, log):
-    """`references` and whether the store held them. An entry is named for everything the cast
-    reads, the render's probes included, so none can go stale."""
+def entry(scene, width, height, host, log):
+    """The store's path for `scene`'s references, named for everything the cast reads, the render's
+    probes included, so none can go stale."""
     slot = hashlib.sha256(repr((width, height, host, sys.executable, sys.version, mx.getVersionString(),
                                 np.__version__, oiio.__version__, Usd.GetVersion(),
                                 os.environ["MATERIALX"])).encode()).hexdigest()[:12]
@@ -2143,8 +2144,13 @@ def stored_references(scene, width, height, host, log):
     with open(log.replace(".log", ".probes"), "rb") as f:
         data = f.read()
     files.update(f"probes {len(data)}\n".encode() + data)
-    prefix = f"{os.path.basename(scene)[:-5]}.{slot}."
-    path = os.path.join(STORE, prefix + files.hexdigest()[:16])
+    return os.path.join(STORE, f"{os.path.basename(scene)[:-5]}.{slot}.{files.hexdigest()[:16]}")
+
+
+def stored_references(scene, width, height, host, log):
+    """`references` and whether the store held them."""
+    path = entry(scene, width, height, host, log)
+    prefix = path[:path.rindex(".") + 1]
     try:
         with open(path, "rb") as f:
             return unpack(f.read()), True
@@ -2208,6 +2214,14 @@ def recast(size, host, log):
     if same(dict(zip(stored, reversed(stored.values()))), fresh):
         failures.append(f"the control '{RECAST}'s frames swapped' matches a fresh cast")
     return failures
+
+
+def lazily(compute, *args):
+    """A call giving `stored_references(*args)`. A stored entry is read only when called, so one
+    scene's references are held at a time, and a missing one is cast in `compute` now."""
+    if os.path.exists(entry(*args)):
+        return functools.partial(stored_references, *args)
+    return compute.submit(stored_references, *args).result
 
 
 def differs(stage, host):
@@ -2294,49 +2308,52 @@ def main():
         refs = {}
         for job in concurrent.futures.as_completed(husks.values()):
             s = scene_of[job]
-            refs[s] = compute.submit(stored_references, s, *sizes[s], HUSK, job.result()[1])
+            refs[s] = lazily(compute, s, *sizes[s], HUSK, job.result()[1])
         recorded = {}
         for (s, host), job in records.items():
             # usdrecord takes the image's height from the camera's aspect.
             shape = next(iter(job.result()[0].values()))["color"].shape
             if (s not in refs or shape[:2] != sizes[s][::-1] or differs(stages[s], host)
                     or os.path.basename(s)[:-5] in CAMERA_LIT):
-                recorded[s, host] = compute.submit(stored_references, s, shape[1], shape[0], host,
-                                                   job.result()[1])
+                recorded[s, host] = lazily(compute, s, shape[1], shape[0], host, job.result()[1])
+        facing = os.path.join(SCENES, RECAST)
+        recast_log = (records[facing, usdrecord_host()].result()[1] if record
+                      else husks[facing].result()[1] if husked else None)
         failures = []
         changed = set()
+        jobs = len(refs) + len(recorded)
+        held = 0
         for s in scenes:
             name = os.path.splitext(os.path.basename(s))[0]
             if s in husks:
-                renders, log = husks[s].result()
+                renders, log = husks.pop(s).result()
                 print(f"{name} in husk ({log}):")
-                f, c = check(name, renders, refs[s].result()[0], ["color", "depth", "normal"],
+                cast, hit = refs.pop(s)()
+                held += hit
+                f, c = check(name, renders, cast, ["color", "depth", "normal"],
                              SKIPPED.get(name, ()))
                 failures += f + warned(log, name, CAPPED.get(name, 0), budget_warnings(name), POOLED.get(name, 0))
                 frames = stats(log.replace(".husk.log", ".husk.stats"))
                 failures += blurred(frames, name) + cached(frames, name)
                 if s in agains:
-                    failures += repeated(name, renders, agains[s].result()[0])
+                    failures += repeated(name, renders, agains.pop(s).result()[0])
                 changed |= c
             for host in hosts[s] if record else []:
-                renders, log = records[s, host].result()
+                renders, log = records.pop((s, host)).result()
                 label = "usdrecord, the sky shown" if host.shows_sky else "usdrecord"
                 print(f"{name} in {label} ({log}):")
-                reference = (recorded.get((s, host)) or refs[s]).result()[0]
+                reference, hit = recorded.pop((s, host), lambda: (cast, 0))()
+                held += hit
                 failures += check(f"{name} ({label})", renders, reference, ["color"], SKIPPED.get(name, ()))[0]
                 failures += warned(log, f"{name} ({label})", 0, budget_warnings(name), 0)
-        jobs = list(refs.values()) + list(recorded.values())
-        print(f"references: {sum(j.result()[1] for j in jobs)} of {len(jobs)} from {STORE}")
-    facing = os.path.join(SCENES, RECAST)
-    if record:
-        failures += recast(sizes[facing], usdrecord_host(), records[facing, usdrecord_host()].result()[1])
-    elif husked:
-        failures += recast(sizes[facing], HUSK, husks[facing].result()[1])
+        print(f"references: {held} of {jobs} from {STORE}")
+    if recast_log:
+        failures += recast(sizes[facing], usdrecord_host() if record else HUSK, recast_log)
     # Some controls change only depth or normals, which only husk's images hold.
     for control in CONTROLS if husked else []:
         if control not in changed:
             failures.append(f"the control '{control}' changes no scene's reference")
-    if not husked and not records:
+    if not husked and not record:
         failures.append("no host rendered: husk is not on PATH and usdrecord was not asked for")
     if not husked:
         print("husk is not on PATH: depth, normals and husk's stats were not checked")
