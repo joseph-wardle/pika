@@ -221,7 +221,7 @@ pub struct Probes {
     baked: Option<Grid>,
     state: State,
     /// The steps the last frame recorded, and the GPU time a step took when last measured.
-    recorded: u32,
+    pub recorded: u32,
     per_step: Option<Duration>,
     /// The probes' mean sky visibility.
     pub visibility: f32,

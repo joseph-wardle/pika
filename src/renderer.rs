@@ -575,6 +575,7 @@ impl Renderer {
                 grid: self.grid,
                 late,
                 call: self.stats.calls,
+                probe_steps: self.probes.recorded,
             },
         };
         if late {

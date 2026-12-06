@@ -56,6 +56,8 @@ pub struct Recorded {
     pub late: bool,
     /// The host's render call it was drawn in, counted from 1.
     pub call: u64,
+    /// The probe bake's steps it recorded.
+    pub probe_steps: u32,
 }
 
 /// `record`'s time in named parts, with the CPU time from each lap to the next.
@@ -347,6 +349,7 @@ impl Frame {
             ("draws", u64::from(r.update.draws)),
             ("late", u64::from(r.late)),
             ("call", r.call),
+            ("probe_steps", u64::from(r.probe_steps)),
             ("compiled_surfaces", s.compiled as u64),
             ("baked_textures", s.baked as u64),
             ("texture_uploaded_bytes", s.loaded),
@@ -456,6 +459,7 @@ mod tests {
                 }),
                 late: true,
                 call: 3,
+                probe_steps: 8,
             },
             times: Times {
                 wait: ms(5.25),
@@ -522,7 +526,7 @@ mod tests {
              shadow_pages_held 256 shadow_pages_wanted 300 shadow_pages_drawn 12 shadow_pages_live 5 shadow_draws 9000 \
              shadow_triangles 400000 geometry_bytes 1073741824 view_bytes 40000 target_bytes 14000000 \
              material_bytes 0 shadow_bytes 67108864 surfel_bytes 100663296 probe_bytes 2097152 host_bytes 24145748 vram_used_bytes 2000000000 vram_budget_bytes 15000000000 \
-             moved_meshes 338 moved_transforms 12 layout 0 draws 1 late 1 call 3 compiled_surfaces 0 baked_textures 2 texture_uploaded_bytes 3145728 pending_materials 1 \
+             moved_meshes 338 moved_transforms 12 layout 0 draws 1 late 1 call 3 probe_steps 8 compiled_surfaces 0 baked_textures 2 texture_uploaded_bytes 3145728 pending_materials 1 \
              pending_textures 2 lowered_textures 3 unseen_textures 4 unestimated_textures 5 \
              blurred_textures 6 grid_x 40 grid_y 40 grid_z 20 grid_cell 0.375 surfels 3000000 sky_visibility 0.250 \
              invalid_probes 9 probe_moves 1.500\n";
