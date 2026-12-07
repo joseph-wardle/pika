@@ -321,6 +321,11 @@ impl Renderer {
         Ok(())
     }
 
+    /// Whether no build is out, so each call with nothing changed moves the image on.
+    pub fn settled(&self) -> bool {
+        self.shade.settled()
+    }
+
     /// Returns whether the buffers now hold this frame, with no build still out and all its samples
     /// drawn. While frames change, each call places the frame before and leaves this one on the
     /// GPU, so GPU work overlaps the host's own frame time.
@@ -532,6 +537,7 @@ impl Renderer {
                 moved: moved.points.len(),
                 transforms: moved.transforms.len(),
                 late,
+                call: self.stats.calls,
             },
         };
         if late {

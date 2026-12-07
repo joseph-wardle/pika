@@ -147,6 +147,8 @@ typedef struct pika_frame {
     float occlusion_distance;
     // Hydra's domeLightCameraVisibility.
     bool dome_light_camera_visibility;
+    // An offline host, which waits between calls, so a still view draws all its samples in one.
+    bool batch;
 } pika_frame;
 
 // Keys ending in _ms are milliseconds, the rest counts.

@@ -32,7 +32,7 @@ namespace {
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          ((textureCap, "pika:textureCap"))((shadowPool, "pika:shadowPool"))(
                              (sunThreshold, "pika:sunThreshold"))(
-                             (occlusionDistance, "pika:occlusionDistance")));
+                             (occlusionDistance, "pika:occlusionDistance"))(renderMode));
 
 class PikaRenderPass final : public HdRenderPass {
 public:
@@ -71,6 +71,10 @@ protected:
         // Unsent is shown, as Storm reads it. Solaris never sends it.
         frame.dome_light_camera_visibility = delegate->GetRenderSetting<bool>(
             HdRenderSettingsTokens->domeLightCameraVisibility, true);
+        // usdrecord says so with enableInteractive, husk with its own renderMode.
+        frame.batch =
+            !delegate->GetRenderSetting<bool>(HdRenderSettingsTokens->enableInteractive, true) ||
+            TfStringify(delegate->GetRenderSetting(_tokens->renderMode)) == "batch";
         std::copy_n(state->GetProjectionMatrix().data(), 16, frame.projection);
         GfVec4f clear(0.0f);
         PikaRenderBuffer *first = nullptr;
