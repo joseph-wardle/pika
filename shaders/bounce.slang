@@ -15,7 +15,7 @@ struct Push
     uint first;
     uint count;
     uint stride;
-    uint unused;
+    float spacing;
     Dome *dome;
     Surfel *surfels;
     // Each surfel's neighbours before and after it along the direction.
@@ -37,12 +37,23 @@ float3 sky(float3 toward)
     return dome.radiance * reflection_square(dome.reflection, int(REFLECTION), uv);
 }
 
-// From the neighbour lying along `toward`.
-float3 arriving(uint neighbour, float3 toward)
+// A list is wider than the spacing, so it holds the surfels beside one in its own plane, which a
+// ray from it never reaches.
+static const uint BESIDE = 32;
+
+// From the first neighbour of `f` that lies along `toward`, its link `way`, out of f's plane.
+float3 arriving(Surfel f, uint2 links, uint way, float3 toward)
 {
-    if (neighbour == NONE)
+    uint m = links[way];
+    for (uint hop = 0; hop < BESIDE && m != NONE; hop++)
+    {
+        if (abs(dot(push.surfels[m].position - f.position, f.normal)) >= push.spacing / 4)
+            break;
+        m = push.links[m][way];
+    }
+    if (m == NONE)
         return sky(toward);
-    return leaving(push.surfels[neighbour], push.from[neighbour], -toward);
+    return leaving(push.surfels[m], push.from[m], -toward);
 }
 
 // Samples weigh 1/k down to a floor of 1/8, so the light gathered before its sources were lit
@@ -60,8 +71,8 @@ void propagate(uint3 thread : SV_DispatchThreadID)
         uint s = push.first + i;
         Surfel f = push.surfels[s];
         uint2 n = push.links[s];
-        float3 ahead = arriving(n.y, d);
-        float3 behind = arriving(n.x, -d);
+        float3 ahead = arriving(f, n, 1, d);
+        float3 behind = arriving(f, n, 0, -d);
         // The front gathers from whichever way it faces, the back from the other.
         float c = dot(f.normal, d);
         Irradiance e = push.from[s];
