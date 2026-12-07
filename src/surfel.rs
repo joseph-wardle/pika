@@ -1,11 +1,12 @@
 //! The surfels: points on the static meshes, captured for the bake into a reserve held for the
 //! session, as the shadow pool is, so textures never see the bake come and go. Lists along a
-//! direction link each to its neighbours along it.
+//! direction link each to its neighbours along it, and their light steps along the links.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ash::vk;
 
+use crate::dome;
 use crate::geometry::{self, Addresses, Geometry};
 use crate::gpu::{self, Buffer};
 use crate::grid::Grid;
@@ -14,7 +15,9 @@ use crate::shade::Shade;
 
 /// Must match `Surfel` in `shaders/square.slang`.
 pub const BYTES: u64 = 40;
-/// 160 MB.
+/// `Irradiance` in `shaders/square.slang`.
+const LIGHT: u64 = 16;
+/// 160 MB, and twice 64 MB of light.
 pub const RESERVE: u32 = 1 << 22;
 /// Surfels across a probe cell, a hypothesis to measure on ALab.
 const PER_CELL: f32 = 4.0;
@@ -39,6 +42,23 @@ struct Capture {
     count: vk::DeviceAddress,
 }
 
+/// Must match `Push` in `shaders/bounce.slang`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BouncePush {
+    direction: [f32; 3],
+    sample: u32,
+    first: u32,
+    count: u32,
+    stride: u32,
+    unused: u32,
+    dome: vk::DeviceAddress,
+    surfels: vk::DeviceAddress,
+    links: vk::DeviceAddress,
+    from: vk::DeviceAddress,
+    into: vk::DeviceAddress,
+}
+
 #[derive(PartialEq)]
 enum State {
     Due,
@@ -52,6 +72,10 @@ pub struct Surfels {
     device: ash::Device,
     /// Allocated by the first capture.
     reserve: Option<Buffer>,
+    /// Two copies, each step reading one and writing the other, allocated with the reserve.
+    light: Option<[Buffer; 2]>,
+    /// The dome a step's light reads past the last surfel, written by the host.
+    dome: Buffer,
     /// The static meshes' draws, written by the host.
     records: Option<Buffer>,
     /// One `Capture` an axis, written by the host.
@@ -65,10 +89,11 @@ pub struct Surfels {
     pub held: u32,
     warned: bool,
     lists: Lists,
+    propagate: gpu::Compute,
 }
 
 impl Surfels {
-    pub fn new(device: &gpu::Device, lists: &[u32]) -> Result<Self, String> {
+    pub fn new(device: &gpu::Device, lists: &[u32], bounce: &[u32]) -> Result<Self, String> {
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let storage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -76,6 +101,8 @@ impl Surfels {
         Ok(Self {
             device: device.raw.clone(),
             reserve: None,
+            light: None,
+            dome: Buffer::host(device, size_of::<dome::Constants>() as u64, storage, host)?,
             records: None,
             captures: Buffer::host(device, captures, storage, host)?,
             count: Buffer::host(device, 4, storage, host)?,
@@ -86,6 +113,7 @@ impl Surfels {
             held: 0,
             warned: false,
             lists: Lists::new(device, lists)?,
+            propagate: gpu::Compute::new(device, bounce, c"propagate", size_of::<BouncePush>())?,
         })
     }
 
@@ -144,11 +172,16 @@ impl Surfels {
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let reserve = match &mut self.reserve {
             Some(b) => b,
-            slot => slot.insert(Buffer::device_local(
-                device,
-                RESERVE as u64 * BYTES,
-                storage,
-            )?),
+            slot => {
+                let cleared = storage | vk::BufferUsageFlags::TRANSFER_DST;
+                let light = || Buffer::device_local(device, RESERVE as u64 * LIGHT, cleared);
+                self.light = Some([light()?, light()?]);
+                slot.insert(Buffer::device_local(
+                    device,
+                    RESERVE as u64 * BYTES,
+                    storage,
+                )?)
+            }
         };
         self.count.bytes().fill(0);
         let [low, high] = reach(grid);
@@ -267,10 +300,60 @@ impl Surfels {
         self.lists.record(device, cb, surfels, self.held, &along)
     }
 
+    /// Records the light the first step reads cleared, before a bake. The caller orders reads
+    /// after.
+    pub fn unlit(&self, cb: vk::CommandBuffer) {
+        let (Some([first, _]), 1..) = (&self.light, self.held) else {
+            return;
+        };
+        let size = u64::from(self.held) * LIGHT;
+        // SAFETY: recording outside a render pass, into this device's buffer, which holds `held`.
+        unsafe { self.device.cmd_fill_buffer(cb, first.raw, 0, size, 0) };
+    }
+
+    /// Links `listed`, then records the light's `sample`th step along it, from 1 after `unlit`,
+    /// outside a render pass. Returns the light written. The caller orders the lists' writes
+    /// before, and reads of the light after.
+    pub fn propagate(
+        &mut self,
+        cb: vk::CommandBuffer,
+        listed: &Listed,
+        sample: u32,
+        dome: &dome::Constants,
+    ) -> vk::DeviceAddress {
+        let (Some(light), Some(links)) = (&self.light, self.lists.links()) else {
+            return 0;
+        };
+        let bytes = gpu::bytes(std::slice::from_ref(dome));
+        self.dome.bytes()[..bytes.len()].copy_from_slice(bytes);
+        let step = sample as usize - 1;
+        let (from, into) = (&light[step % 2], &light[(step + 1) % 2]);
+        let push = |first, count, stride| BouncePush {
+            direction: listed.square.direction,
+            sample,
+            first,
+            count,
+            stride,
+            unused: 0,
+            dome: self.dome.address,
+            surfels: listed.surfels,
+            links: links.address,
+            from: from.address,
+            into: into.address,
+        };
+        self.lists.link(cb, listed);
+        barrier(&self.device, cb);
+        let surfels = 0..listed.held;
+        self.propagate.record(cb, &[surfels], push);
+        into.address
+    }
+
     pub fn memory(&self) -> gpu::Memory {
         let mut memory = self.count.memory();
+        memory += self.dome.memory();
         memory += self.lists.memory();
-        for b in self.reserve.iter().chain(&self.records) {
+        let light = self.light.iter().flatten();
+        for b in self.reserve.iter().chain(&self.records).chain(light) {
             memory += b.memory();
         }
         memory
@@ -289,7 +372,8 @@ fn extent(axis: usize, low: [f32; 3], high: [f32; 3], spacing: f32) -> [u32; 2] 
     [side(0), side(1)]
 }
 
-/// The capture's view down z as a view-projection, as `captured` in `shaders/furnace.slang` projects.
+/// The capture's view down z as a view-projection, as `captured` in `shaders/furnace.slang`
+/// projects.
 fn along_z(low: [f32; 3], high: [f32; 3], extent: [u32; 2], spacing: f32) -> [[f32; 4]; 4] {
     let [x, y] = extent.map(|n| n as f32 * spacing);
     let z = high[2] - low[2];

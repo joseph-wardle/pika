@@ -1,8 +1,10 @@
-// The probes' sky visibility. A probe sees the sky along a direction, and against it, unless a
-// surfel in its list lies that way. Everything is two-sided, so a probe judges leaks by how near
-// the surfels lie, not which way they face.
+// The probes' sky visibility and bounced light. A probe sees the sky along a direction, and
+// against it, unless a surfel in its list lies that way, and then the light leaving the nearest.
+// Everything is two-sided, so a probe judges leaks by how near the surfels lie, not which way they
+// face.
 
 #include "square.slang"
+#include "view.slang"
 
 // src/grid.rs DIRECTIONS, each sampled both ways.
 static const uint DIRECTIONS = 64;
@@ -19,6 +21,8 @@ struct Sums
     // The rays that cross a surfel within a quarter cell.
     uint close;
     uint3 unused;
+    // The light arriving from the nearest surfels, red, green and blue, as `sky`.
+    float4 bounce[3];
 };
 
 // src/grid.rs mirrors it.
@@ -35,8 +39,9 @@ struct Push
     // Each probe's position, moved out, and 1 if valid, 0 if not.
     float4 *points;
     Sums *sums;
-    // L1 at half precision, as V(w) = c0 + dot(c1, w).
-    uint2 *probes;
+    Probe *probes;
+    // The surfels' light this step.
+    Irradiance *light;
 };
 
 [[vk::push_constant]]
@@ -97,12 +102,29 @@ void sky(uint3 thread : SV_DispatchThreadID)
         float depth = dot(x, s.direction);
         bool2 blocked = false;
         bool2 close = false;
+        // The nearest along the direction, then against it.
+        uint2 nearest = NONE;
+        float3 ahead = 0;
+        float3 behind = 0;
         for (uint k = push.starts[l]; k < push.starts[l + 1]; k++)
         {
-            Surfel f = push.surfels[push.members[k]];
+            uint m = push.members[k];
+            Surfel f = push.surfels[m];
             // A surfel level with the probe blocks both ways.
             float d = dot(f.position, s.direction);
             blocked = blocked || bool2(d >= depth, d <= depth);
+            bool nearer = nearest.x == NONE || before(f.position, m, ahead, nearest.x, s.direction);
+            if (d >= depth && nearer)
+            {
+                nearest.x = m;
+                ahead = f.position;
+            }
+            nearer = nearest.y == NONE || before(behind, nearest.y, f.position, m, s.direction);
+            if (d <= depth && nearer)
+            {
+                nearest.y = m;
+                behind = f.position;
+            }
             // Where the ray crosses the surfel's plane, if near the surfel.
             float t = dot(f.position - x, f.normal) / dot(s.direction, f.normal);
             bool crosses = abs(t) < quarter && length(x + t * s.direction - f.position) < s.pixel;
@@ -115,7 +137,28 @@ void sky(uint3 thread : SV_DispatchThreadID)
             seen += float4(1, -s.direction);
         push.sums[p].sky += seen;
         push.sums[p].close += uint(close.x) + uint(close.y);
+        float3 bounce[2] = { 0, 0 };
+        float3 way[2] = { s.direction, -s.direction };
+        for (uint w = 0; w < 2; w++)
+        {
+            uint m = nearest[w];
+            if (m != NONE)
+                bounce[w] = leaving(push.surfels[m], push.light[m], -way[w]);
+        }
+        for (uint c = 0; c < 3; c++)
+        {
+            float4 sum = bounce[0][c] * float4(1, way[0]) + bounce[1][c] * float4(1, way[1]);
+            push.sums[p].bounce[c] += sum;
+        }
     }
+}
+
+// From sums over the directions both ways.
+float4 l1(float4 sum)
+{
+    float4 mean = sum / (2 * DIRECTIONS);
+    // Directions over the sphere average to a third of the identity.
+    return float4(mean.x, 3 * mean.yzw);
 }
 
 [shader("compute")]
@@ -125,10 +168,11 @@ void store(uint3 thread : SV_DispatchThreadID)
     for (uint i = thread.x; i < push.count; i += push.stride)
     {
         uint p = push.first + i;
-        float4 mean = push.sums[p].sky / (2 * DIRECTIONS);
-        // Directions over the sphere average to a third of the identity.
-        float4 l1 = float4(mean.x, 3 * mean.yzw);
-        push.probes[p] = uint2(packHalf2x16(l1.xy), packHalf2x16(l1.zw));
+        Probe probe;
+        probe.visibility = packed(l1(push.sums[p].sky));
+        for (uint c = 0; c < 3; c++)
+            probe.bounce[c] = packed(l1(push.sums[p].bounce[c]));
+        push.probes[p] = probe;
         // Most rays enclosed within a quarter cell.
         push.points[p].w = push.sums[p].close > DIRECTIONS ? 0 : 1;
     }

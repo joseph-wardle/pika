@@ -1,11 +1,12 @@
-//! The probe grid over the static scene, and its probes' sky visibility and validity baked from
-//! the surfels.
+//! The probe grid over the static scene, and its probes' sky visibility, validity and bounced
+//! light baked from the surfels.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use ash::vk;
 
+use crate::dome;
 use crate::draw;
 use crate::gpu::{self, Buffer};
 use crate::link::Links;
@@ -134,6 +135,7 @@ struct Push {
     points: vk::DeviceAddress,
     sums: vk::DeviceAddress,
     probes: vk::DeviceAddress,
+    light: vk::DeviceAddress,
 }
 
 /// Must match `Probes` in `shaders/view.slang`.
@@ -149,7 +151,9 @@ pub struct Constants {
 }
 
 /// `Sums` in `shaders/probe.slang`.
-const SUMS: u64 = 48;
+const SUMS: u64 = 96;
+/// `Probe` in `shaders/view.slang`.
+const PROBE: u64 = 32;
 
 /// The steps a cell that `shaders/probe.slang` counts a probe's pushes in.
 const MOVE_STEPS: f32 = 65536.0;
@@ -159,6 +163,8 @@ struct Summed {
     l1: [f32; 4],
     moved: [f32; 3],
     valid: bool,
+    /// Red, green and blue.
+    bounce: [[f32; 4]; 3],
 }
 
 fn summed(read: &[u8], grid: Grid) -> impl Iterator<Item = Summed> + '_ {
@@ -171,11 +177,20 @@ fn summed(read: &[u8], grid: Grid) -> impl Iterator<Item = Summed> + '_ {
         let float = |i: usize| f32::from_ne_bytes(words[i]);
         let int = |i: usize| i32::from_ne_bytes(words[i]) as f32;
         let mean = |i: usize| float(i) / (2 * DIRECTIONS) as f32;
+        // Directions over the sphere average to a third of the identity.
+        let l1 = |i: usize| {
+            [
+                mean(i),
+                3.0 * mean(i + 1),
+                3.0 * mean(i + 2),
+                3.0 * mean(i + 3),
+            ]
+        };
         Summed {
-            // Directions over the sphere average to a third of the identity.
-            l1: [mean(0), 3.0 * mean(1), 3.0 * mean(2), 3.0 * mean(3)],
+            l1: l1(0),
             moved: std::array::from_fn(|a| int(4 + a) / MOVE_STEPS * grid.cell / int(7).max(1.0)),
             valid: u32::from_ne_bytes(words[8]) <= DIRECTIONS,
+            bounce: [l1(12), l1(16), l1(20)],
         }
     })
 }
@@ -194,7 +209,7 @@ enum State {
 struct Set {
     /// Each probe's position, moved out, and 1 if valid.
     points: Buffer,
-    /// L1 sky visibility at half precision.
+    /// `Probe` in `shaders/view.slang`.
     probes: Buffer,
 }
 
@@ -241,7 +256,7 @@ impl Probes {
         let set = || -> Result<Set, String> {
             Ok(Set {
                 points: Buffer::device_local(device, PROBES * 16, copied)?,
-                probes: Buffer::device_local(device, PROBES * 8, usage)?,
+                probes: Buffer::device_local(device, PROBES * PROBE, usage)?,
             })
         };
         Ok(Self {
@@ -291,13 +306,14 @@ impl Probes {
         self.state == State::Baked
     }
 
-    /// Records the next slice of the bake, outside a render pass: steps of about `budget` in all,
-    /// at the last time measured, and at least one.
+    /// Records the next slice of the bake under `dome`, outside a render pass: steps of about
+    /// `budget` in all, at the last time measured, and at least one.
     pub fn bake(
         &mut self,
         device: &gpu::Device,
         cb: vk::CommandBuffer,
         surfels: &mut Surfels,
+        dome: &dome::Constants,
         budget: Duration,
     ) -> Result<(), String> {
         self.recorded = 0;
@@ -307,6 +323,7 @@ impl Probes {
         let first = match self.state {
             State::Due if surfels.settled() => {
                 self.start(cb, grid);
+                surfels.unlit(cb);
                 0
             }
             State::Baking(step) => step,
@@ -319,11 +336,11 @@ impl Probes {
         let d = &self.device;
         let count = grid.cells.iter().product::<u32>();
         let probes = 0..count;
-        // The slices before, in frames before.
+        // The slices before, in frames before, and the dome's passes.
         surfel::barrier(d, cb);
         for step in first..last {
             if step == DIRECTIONS {
-                let push = |first, count, stride| self.push(None, first, count, stride);
+                let push = |first, count, stride| self.push(None, 0, first, count, stride);
                 self.moves.record(cb, std::slice::from_ref(&probes), push);
                 surfel::barrier(d, cb);
             }
@@ -334,7 +351,9 @@ impl Probes {
             };
             let listed = surfels.list(device, cb, direction(step % DIRECTIONS))?;
             surfel::barrier(d, cb);
-            let push = |first, count, stride| self.push(Some(&listed), first, count, stride);
+            let light = surfels.propagate(cb, &listed, step + 1, dome);
+            surfel::barrier(d, cb);
+            let push = |first, count, stride| self.push(Some(&listed), light, first, count, stride);
             pass.record(cb, std::slice::from_ref(&probes), push);
             surfel::barrier(d, cb);
         }
@@ -343,7 +362,7 @@ impl Probes {
             self.state = State::Baking(last);
             return Ok(());
         }
-        let push = |first, count, stride| self.push(None, first, count, stride);
+        let push = |first, count, stride| self.push(None, 0, first, count, stride);
         self.store.record(cb, &[probes], push);
         let summed = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -422,8 +441,8 @@ impl Probes {
         true
     }
 
-    /// The bake just read: its grid, then each probe's position, 1 if valid, and L1 before
-    /// rounding to half precision, for hydra/image.py.
+    /// The bake just read: its grid, then each probe's position, 1 if valid, L1 visibility, and L1
+    /// bounce in red, green and blue, before rounding to half precision, for hydra/image.py.
     pub fn text(&mut self) -> String {
         let Some(grid) = self.baked else {
             return String::new();
@@ -434,9 +453,12 @@ impl Probes {
         for (probe, at) in summed(self.read.bytes(), grid).zip(placed) {
             let at = at.as_chunks::<4>().0;
             let [x, y, z] = std::array::from_fn(|a| f32::from_ne_bytes(at[a]) + probe.moved[a]);
-            let [c0, c1, c2, c3] = probe.l1;
             let valid = u8::from(probe.valid);
-            text += &format!("{x} {y} {z} {valid} {c0} {c1} {c2} {c3}\n");
+            text += &format!("{x} {y} {z} {valid}");
+            for c in probe.l1.iter().chain(probe.bounce.as_flattened()) {
+                text += &format!(" {c}");
+            }
+            text += "\n";
         }
         text
     }
@@ -465,8 +487,15 @@ impl Probes {
         memory
     }
 
-    /// `listed` for a pass along a direction.
-    fn push(&self, listed: Option<&Listed>, first: u32, count: u32, stride: u32) -> Push {
+    /// `listed` and the surfels' `light` for a pass along a direction.
+    fn push(
+        &self,
+        listed: Option<&Listed>,
+        light: vk::DeviceAddress,
+        first: u32,
+        count: u32,
+        stride: u32,
+    ) -> Push {
         let listed = listed.copied().unwrap_or_default();
         Push {
             square: listed.square,
@@ -480,16 +509,19 @@ impl Probes {
             points: self.next.points.address,
             sums: self.sums.address,
             probes: self.next.probes.address,
+            light,
         }
     }
 }
 
 /// The `i`th of `DIRECTIONS` spread evenly over a hemisphere: even in height, which is even in
-/// area, and turned by the golden angle.
+/// area, and turned by the golden angle. In bit-reversed order of height, so any 8 in a row span
+/// it, as the surfels' mean over their latest samples needs.
 fn direction(i: u32) -> [f32; 3] {
-    let z = (i as f32 + 0.5) / DIRECTIONS as f32;
+    let band = i.reverse_bits() >> (32 - DIRECTIONS.trailing_zeros());
+    let z = (band as f32 + 0.5) / DIRECTIONS as f32;
     let r = (1.0 - z * z).sqrt();
-    let turn = i as f32 * std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    let turn = band as f32 * std::f32::consts::PI * (3.0 - 5f32.sqrt());
     [r * turn.cos(), r * turn.sin(), z]
 }
 
@@ -613,6 +645,22 @@ mod tests {
             [x / r * a.sin(), y / r * a.sin(), a.cos()]
         };
         assert!(spread(&crowded)[2][2] > 0.4);
+    }
+
+    #[test]
+    fn any_8_directions_in_a_row_span_the_heights() {
+        let spread = |direction: &dyn Fn(u32) -> [f32; 3]| {
+            let worst = (0..DIRECTIONS - 8).map(|first| {
+                let mean = (first..first + 8).map(|i| direction(i)[2]).sum::<f32>() / 8.0;
+                (mean - 0.5).abs()
+            });
+            worst.fold(0.0, f32::max)
+        };
+        // Within an eighth's band.
+        assert!(spread(&direction) < 1.0 / 16.0);
+        // Control: in order of height, 8 in a row crowd one band.
+        let ordered = |i: u32| direction((i << 26).reverse_bits());
+        assert!(spread(&ordered) > 0.3);
     }
 
     #[test]

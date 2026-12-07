@@ -111,7 +111,7 @@ void append(float3 position, float3 normal, float3 albedo, float3 emission)
     Surfel s;
     s.position = position;
     s.normal = dot(normal, normal) > 0 ? normalize(normal) : float3(0);
-    s.albedo = uint2(packHalf2x16(albedo.rg), packHalf2x16(float2(albedo.b, 0)));
-    s.emission = uint2(packHalf2x16(emission.rg), packHalf2x16(float2(emission.b, 0)));
+    s.albedo = packed(float4(albedo, 0));
+    s.emission = packed(float4(emission, 0));
     capture->surfels[i] = s;
 }

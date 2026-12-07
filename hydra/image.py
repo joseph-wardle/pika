@@ -1255,7 +1255,7 @@ def baked(path):
     if len(table) != cells.prod():
         raise ValueError(f"{path}: {len(table)} probes for {cells} cells")
     return Probes(np.array(head[:3], float), float(head[3]), cells, table[:, :3], table[:, 3],
-                  table[:, 4:].astype(np.float16).astype(float))
+                  table[:, 4:8].astype(np.float16).astype(float))
 
 
 def sky_visibility(probes, p, n, plane, control):

@@ -282,6 +282,14 @@ struct Slice
     uint occluded;
 };
 
+// L1 at half precision, as V(w) = c0 + dot(c1, w).
+struct Probe
+{
+    uint2 visibility;
+    // The light bounced from the surfels, red, green and blue.
+    uint2 bounce[3];
+};
+
 // The baked probes, src/grid.rs's. No cells until a bake.
 struct Probes
 {
@@ -291,8 +299,7 @@ struct Probes
     uint3 cells;
     // Each probe's moved position, with 1 in w if valid.
     float4 *points;
-    // L1 sky visibility at half precision, as V(w) = c0 + dot(c1, w).
-    uint2 *probes;
+    Probe *probes;
 };
 
 // A pixel's slices, left by shaders/occlusion.slang for shading.

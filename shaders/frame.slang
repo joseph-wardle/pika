@@ -498,7 +498,7 @@ float4 sky_visibility(float3 N)
         float3 to = point.xyz - x;
         float facing = length(to) > 0 ? (dot(normalize(to), N) + 1) / 2 : 1;
         float w = t.x * t.y * t.z * point.w * (facing * facing);
-        uint2 h = g.probes[p];
+        uint2 h = g.probes[p].visibility;
         sum += w * float4(unpackHalf2x16ToFloat(h.x), unpackHalf2x16ToFloat(h.y));
         total += w;
     }

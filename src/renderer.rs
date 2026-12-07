@@ -277,6 +277,7 @@ impl Renderer {
                 sky,
                 occlusion,
                 lists,
+                bounce,
                 probe,
             ],
             compiled,
@@ -292,6 +293,7 @@ impl Renderer {
             "sky",
             "occlusion",
             "lists",
+            "bounce",
             "probe",
         ])?;
         stats.compiled_shaders = compiled;
@@ -310,7 +312,7 @@ impl Renderer {
             film: Film::new(&device, &film.spirv)?,
             occlusion: Occlusion::new(&device, &occlusion.spirv)?,
             probes: Probes::new(&device, &probe.spirv)?,
-            surfels: Surfels::new(&device, &lists.spirv)?,
+            surfels: Surfels::new(&device, &lists.spirv, &bounce.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
             grid: None,
             grid_tags: Vec::new(),
@@ -428,8 +430,10 @@ impl Renderer {
         (self.surfels).capture(&self.device, cb, geometry, addresses.as_ref(), shade)?;
         self.commands.mark("surfels")?;
         laps.lap("surfels");
+        let (dome, sun) =
+            (self.dome).update(&self.device, &self.store, cb, inputs.sun_threshold)?;
         let budget = if paused { grid::PAUSED } else { grid::MOVING };
-        (self.probes).bake(&self.device, cb, &mut self.surfels, budget)?;
+        (self.probes).bake(&self.device, cb, &mut self.surfels, &dome, budget)?;
         self.commands.mark("probes")?;
         laps.lap("probes");
         // Asked again, because the update above may have finished a texture swap. A swap draws the
@@ -442,8 +446,6 @@ impl Renderer {
         // With no frame before, nothing has moved.
         let previous_view_projection =
             (self.film.previous_view_projection()).unwrap_or(unjittered.view_projection);
-        let (dome, sun) =
-            (self.dome).update(&self.device, &self.store, cb, inputs.sun_threshold)?;
         if inputs.dome_light_camera_visibility {
             (self.dome).show(&self.device, cb, inputs.texture_cap)?;
         }
