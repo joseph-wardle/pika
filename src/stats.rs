@@ -19,6 +19,8 @@ pub struct Stats {
     last_render: Option<Instant>,
     pub syncs: Vec<Sync>,
     pub frames: Vec<Frame>,
+    /// Built-in shaders slangc compiled for this session. The cache answered for the rest.
+    pub compiled_shaders: usize,
 }
 
 /// From the delegate's `Update` to its `CommitResources`, including Hydra's own pulls.
@@ -110,6 +112,7 @@ impl Stats {
             last_render: None,
             syncs: Vec::new(),
             frames: Vec::new(),
+            compiled_shaders: 0,
         };
         if let Ok(path) = std::env::var("PIKA_STATS") {
             let file = File::create(&path)
@@ -209,6 +212,7 @@ impl Stats {
         let mut pairs = vec![
             ("syncs".into(), self.syncs.len() as f64),
             ("frames".into(), self.frames.len() as f64),
+            ("compiled_shaders".into(), self.compiled_shaders as f64),
         ];
         if let Some(sync) = self.syncs.last() {
             pairs.extend(
@@ -485,6 +489,7 @@ mod tests {
             last_render: None,
             syncs: Vec::new(),
             frames: vec![frame(None), frame(Some(29.0))],
+            compiled_shaders: 0,
         };
         let get = |stats: &Stats, key: &str| {
             (stats.host().into_iter())
@@ -527,6 +532,7 @@ mod tests {
             last_render: None,
             syncs: Vec::new(),
             frames: vec![frame(None), frame(Some(29.0)), frame(Some(31.0))],
+            compiled_shaders: 0,
         };
         let summary = stats.summary();
         assert!(

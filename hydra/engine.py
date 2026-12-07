@@ -8,6 +8,7 @@ Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 import glob
 import os
 import sys
+import tempfile
 import time
 
 from PySide6.QtCore import QSize
@@ -198,6 +199,29 @@ def settles(path, fbo):
     print(f"engine: the trough's occlusion went from {first:.2f} rough to {last:.2f}")
 
 
+def cached(path, fbo):
+    """A fresh cache compiles Pika's own shaders, a second session none, and one with an entry cut
+    short only that one."""
+    saved = os.environ.get("PIKA_CACHE")
+    counts = []
+    with tempfile.TemporaryDirectory() as cache:
+        os.environ["PIKA_CACHE"] = cache
+        for cut in (False, False, True):
+            if cut:
+                with open(sorted(glob.glob(f"{cache}/shaders/*/*.spv"))[0], "r+b") as spv:
+                    spv.truncate(20)
+            engine, stage, params = scene(path)
+            frame(engine, stage, params, fbo)
+            counts.append(int(engine.GetRenderStats().get("compiled_shaders", -1)))
+    if saved is None:
+        del os.environ["PIKA_CACHE"]
+    else:
+        os.environ["PIKA_CACHE"] = saved
+    if not counts[0] or counts[1:] != [0, 1]:
+        sys.exit(f"engine: sessions compiled {counts} shaders, not some, then 0, then 1 once cut")
+    print(f"engine: a fresh cache compiled {counts[0]} shaders, a second session 0, a cut one 1")
+
+
 def main(clay, painted, mipped, penumbra, trough):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
@@ -217,6 +241,7 @@ def main(clay, painted, mipped, penumbra, trough):
     grey = pixels[-1]
     if max(grey) - min(grey) > 1 or grey[0] < 16:
         sys.exit(f"engine: the clay is not grey: {grey}")
+    cached(clay, fbo)
 
     engine, stage, params = scene(painted)
     pixel = frame(engine, stage, params, fbo)

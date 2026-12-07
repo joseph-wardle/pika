@@ -1,4 +1,4 @@
-//! Slang shaders, compiled by the `slangc` on `PATH`. Material surfaces are cached.
+//! Slang shaders, compiled by the `slangc` on `PATH` and cached.
 
 use std::io::{Cursor, ErrorKind};
 use std::path::Path;
@@ -24,19 +24,98 @@ pub struct Shader {
     pub spirv: Vec<u32>,
 }
 
-pub fn compile(name: &str) -> Result<Shader, String> {
+/// Pika's own shaders in `names`' order, and how many slangc compiled. Any may import any file in
+/// `shaders/`, so one key covers them all.
+pub fn builtins<const N: usize>(names: [&str; N]) -> Result<([Shader; N], usize), String> {
+    let version = version()?;
+    let mut files = std::fs::read_dir(SHADERS)
+        .and_then(|d| {
+            d.map(|e| e.map(|e| e.path()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|e| format!("cannot list {SHADERS}: {e}"))?;
+    files.sort();
+    let mut sources = Vec::new();
+    for path in files {
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        sources.push((
+            path.file_name().unwrap().to_string_lossy().into_owned(),
+            bytes,
+        ));
+    }
+    let dir = cache::root()?.join(format!("shaders/{:016x}", key(&sources, version)));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let loaded: Vec<_> = std::thread::scope(|s| {
+        let threads: Vec<_> = names
+            .map(|n| s.spawn(|| builtin(&dir, n)))
+            .into_iter()
+            .collect();
+        threads.into_iter().map(|t| t.join()).collect()
+    });
+    let (mut shaders, mut compiled) = (Vec::with_capacity(N), 0);
+    for result in loaded {
+        let (spirv, fresh) = result.map_err(|_| "a shader compile panicked")??;
+        compiled += usize::from(fresh);
+        shaders.push(Shader {
+            slangc_version: version.to_owned(),
+            spirv,
+        });
+    }
+    let Ok(shaders) = shaders.try_into() else {
+        unreachable!("one shader per name")
+    };
+    Ok((shaders, compiled))
+}
+
+/// Lengths go in too, so moving bytes from one file to the next changes the key.
+fn key(sources: &[(String, Vec<u8>)], version: &str) -> u64 {
+    let flags = FLAGS.join(" ");
+    let lengths: Vec<[u8; 16]> = (sources.iter())
+        .map(|(name, bytes)| {
+            let mut l = [0; 16];
+            l[..8].copy_from_slice(&(name.len() as u64).to_le_bytes());
+            l[8..].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            l
+        })
+        .collect();
+    let mut parts: Vec<&[u8]> = vec![flags.as_bytes(), version.as_bytes()];
+    for ((name, bytes), l) in sources.iter().zip(&lengths) {
+        parts.extend([&l[..], name.as_bytes(), bytes]);
+    }
+    cache::fnv1a(&parts)
+}
+
+/// Its SPIR-V, and whether slangc ran rather than the cache answering.
+fn builtin(dir: &Path, name: &str) -> Result<(Vec<u32>, bool), String> {
+    let spv = dir.join(format!("{name}.spv"));
+    let read = || {
+        let bytes =
+            std::fs::read(&spv).map_err(|e| format!("cannot read {}: {e}", spv.display()))?;
+        words(&bytes, &spv.display().to_string())
+    };
+    let why = match read() {
+        Ok(spirv) => return Ok((spirv, false)),
+        Err(why) => why,
+    };
+    // Absent, or cut short by a write that never finished.
+    if spv.exists() {
+        cache::discard(&spv, &why)?;
+    }
     let path = format!("{SHADERS}/{name}.slang");
-    let output = slangc(&[&[path.as_str()], &FLAGS[..]].concat())?;
+    let out = dir.join(format!("{name}.{}.spv", cache::unique()));
+    let mut args = vec![path.as_str(), "-o", out.to_str().unwrap()];
+    args.extend(FLAGS);
+    let output = slangc(&args)?;
     if !output.status.success() {
+        let _ = std::fs::remove_file(&out);
         return Err(format!(
             "slangc failed on {path}:\n{}",
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    Ok(Shader {
-        slangc_version: version()?.to_owned(),
-        spirv: words(&output.stdout, &path)?,
-    })
+    std::fs::rename(&out, &spv).map_err(|e| format!("cannot write {}: {e}", spv.display()))?;
+    Ok((read()?, true))
 }
 
 pub struct Compiled {
@@ -211,5 +290,21 @@ mod tests {
         }
         assert!(words(&bytes(&module)[..30], "m").is_err());
         assert!(words(b"not spirv at all", "m").is_err());
+    }
+
+    #[test]
+    fn any_edit_changes_the_key() {
+        let file = |name: &str, text: &str| (name.to_owned(), text.as_bytes().to_vec());
+        let sources = [file("frame.slang", "ab"), file("mesh.slang", "c")];
+        let base = key(&sources, "v1");
+        assert_eq!(key(&sources.clone(), "v1"), base);
+        // The control: each change must give another key.
+        let edited = [file("frame.slang", "ax"), file("mesh.slang", "c")];
+        let moved = [file("frame.slang", "a"), file("mesh.slang", "bc")];
+        let renamed = [file("frame.slang", "ab"), file("film.slang", "c")];
+        for other in [&edited, &moved, &renamed] {
+            assert_ne!(key(other, "v1"), base);
+        }
+        assert_ne!(key(&sources, "v2"), base);
     }
 }

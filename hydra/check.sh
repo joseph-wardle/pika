@@ -170,16 +170,14 @@ nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
 rm -f "$OUT/display"
 Xvfb -displayfd 3 -nolisten tcp -screen 0 640x480x24 3>"$OUT/display" 2>"$OUT/xvfb.log" &
 xvfb=$!
-trap 'kill $xvfb' EXIT
+trap 'kill $xvfb ${images:-} 2>/dev/null' EXIT
 until [ -s "$OUT/display" ]; do
     kill -0 $xvfb 2>/dev/null || { echo "Xvfb did not start (see $OUT/xvfb.log)"; exit 1; }
     sleep 0.1
 done
-DISPLAY=:$(cat "$OUT/display") "$PYTHON" "$ROOT/hydra/image.py" "$OUT/images" usdrecord ||
-    fail "the images differ from their references (see above)"
-for log in "$OUT"/images/*.log; do
-    clean "$(basename "$log" .log)" "$log"
-done
+# The slowest check, so it runs beside the rest.
+DISPLAY=:$(cat "$OUT/display") "$PYTHON" "$ROOT/hydra/image.py" "$OUT/images" usdrecord >"$OUT/images.log" 2>&1 &
+images=$!
 # An empty shadow pool is refused. Only husk hands Pika the render settings' pool.
 if [ -n "${HFS:-}" ]; then
 cat >"$OUT/unpooled.usda" <<EOF
@@ -220,7 +218,7 @@ first=${fixtures[0]}
 DISPLAY=:$(cat "$OUT/display") "$PYTHON" "$ROOT/hydra/engine.py" "$ROOT/hydra/scenes/cube.usda" \
     "$ROOT/hydra/scenes/painted.usda" "$ROOT/hydra/scenes/mipped.usda" "$ROOT/hydra/scenes/penumbra.usda" \
     "$ROOT/hydra/scenes/trough.usda" >"$OUT/engine.log" 2>&1 ||
-    fail "the host does not see Pika's stats, a pending material is not clay or as it was, a cap change in session differs from a fresh session, a soft shadow does not accumulate or occlusion's noise does not settle (see $OUT/engine.log)"
+    fail "the host does not see Pika's stats, a session recompiles cached shaders, a pending material is not clay or as it was, a cap change in session differs from a fresh session, a soft shadow does not accumulate or occlusion's noise does not settle (see $OUT/engine.log)"
 clean engine "$OUT/engine.log"
 grep -q "^pika: warning: texture .*mips.exr.*cannot read its levels.*; held at 2×2 until the memory budget grows or the textures change$" "$OUT/engine.log" ||
     fail "engine: the raise whose read failed was not warned of (see $OUT/engine.log)"
@@ -228,5 +226,10 @@ DISPLAY=:$(cat "$OUT/display") "$PYTHON" "$ROOT/hydra/film.py" "$ROOT/hydra/scen
     "$ROOT/hydra/scenes/turned.usda" >"$OUT/film.log" 2>&1 ||
     fail "the film's history does not follow a pan, a turn over the sky, objects' motion or a light's change, does not average a soft shadow while playing, or a converged still depends on what came before (see $OUT/film.log)"
 clean film "$OUT/film.log"
+wait $images || fail "the images differ from their references (see below)"
+cat "$OUT/images.log"
+for log in "$OUT"/images/*.log; do
+    clean "$(basename "$log" .log)" "$log"
+done
 
 [ $failed -eq 0 ] && echo "PASS" || exit 1

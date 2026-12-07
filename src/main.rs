@@ -50,7 +50,7 @@ fn run() -> Result<(), String> {
         "opened [{index}] {}, queue family {}",
         instance.devices[index].name, device.queue_family
     );
-    let shader = shader::compile("check")?;
+    let ([shader], _) = shader::builtins(["check"])?;
     println!(
         "slangc {}: check.slang is {} SPIR-V words",
         shader.slangc_version,
