@@ -2239,8 +2239,10 @@ def differs(stage, host):
             or (domed and host.shows_sky != HUSK.shows_sky))
 
 
+# One line, since the bake's capture needs a lowered texture finer than its floor at the first
+# settle.
 def budget_warnings(name):
-    return int(name in BUDGET) + int(any(BLURRED.get(name, (0, 0))))
+    return int(name in BUDGET or any(BLURRED.get(name, (0, 0))))
 
 
 def warned(log, name, capped, lowered, pooled):
