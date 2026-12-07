@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 
@@ -14,6 +14,7 @@ use crate::dome::Dome;
 use crate::film::Film;
 use crate::geometry::Geometry;
 use crate::gpu;
+use crate::grid::{self, Grid, Probes};
 use crate::light::{self, Tiles};
 use crate::occlusion::Occlusion;
 use crate::raster::{self, Raster};
@@ -22,6 +23,7 @@ use crate::shader;
 use crate::shadow::Shadows;
 use crate::stats::{self, Stats};
 use crate::store::{Moved, Store};
+use crate::surfel::Surfels;
 use crate::target::Target;
 use crate::transform::Camera;
 use crate::view::View;
@@ -158,11 +160,18 @@ pub struct Renderer {
     dome: Dome,
     film: Film,
     occlusion: Occlusion,
+    probes: Probes,
+    surfels: Surfels,
     geometry: Geometry,
+    grid: Option<Grid>,
+    /// The render tags `grid` was placed under.
+    grid_tags: Vec<String>,
     device: gpu::Device<'static>,
     pub device_name: String,
     /// `PIKA_STORE_DUMP`, for the fixture checks. Writing it changes nothing about rendering.
     dump: Option<(String, File)>,
+    /// `PIKA_PROBES`, each bake's probes, for the image checks.
+    probe_dump: Option<(String, File)>,
     syncs: usize,
     /// The frame the last call submitted, when it left placing it to this call.
     pending: Option<Pending>,
@@ -251,6 +260,7 @@ impl Renderer {
         };
         let device_name = format!("{}, validation {validation}", instance.devices[index].name);
         let dump = output("PIKA_STORE_DUMP")?;
+        let probe_dump = output("PIKA_PROBES")?;
         let mut stats = Stats::new(&device_name)?;
         let device = instance.open(index)?;
         let (
@@ -265,6 +275,9 @@ impl Renderer {
                 dome,
                 sky,
                 occlusion,
+                surfel,
+                lists,
+                probe,
             ],
             compiled,
         ) = shader::builtins([
@@ -278,6 +291,9 @@ impl Renderer {
             "dome",
             "sky",
             "occlusion",
+            "surfel",
+            "lists",
+            "probe",
         ])?;
         stats.compiled_shaders = compiled;
         let bake = Bake::new()?;
@@ -294,10 +310,15 @@ impl Renderer {
             dome: Dome::new(&device, &dome.spirv, &sky.spirv, bake)?,
             film: Film::new(&device, &film.spirv)?,
             occlusion: Occlusion::new(&device, &occlusion.spirv)?,
+            probes: Probes::new(&device, &probe.spirv)?,
+            surfels: Surfels::new(&device, &surfel.spirv, &lists.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
+            grid: None,
+            grid_tags: Vec::new(),
             device,
             device_name,
             dump,
+            probe_dump,
             syncs: 0,
             pending: None,
             placed: None,
@@ -344,9 +365,8 @@ impl Renderer {
             self.collect(pending, &buffers, &mut aovs)?;
         }
         let placed = self.placed.as_ref();
-        let unchanged = moved == Moved::default()
-            && placed == Some(&(buffers, inputs.clone()))
-            && self.shade.settled();
+        let paused = moved == Moved::default() && placed == Some(&(buffers, inputs.clone()));
+        let unchanged = paused && self.shade.settled() && self.probes.settled();
         if unchanged && self.film.converged() {
             return Ok(true);
         }
@@ -355,6 +375,14 @@ impl Renderer {
 
         let start = Instant::now();
         let mut laps = stats::Laps::start();
+        if moved.statics || inputs.render_tags != self.grid_tags {
+            self.grid_tags.clone_from(&inputs.render_tags);
+            let statics = grid::statics(&self.store, &inputs.render_tags);
+            self.grid = grid::place(&grid::points(&self.store, &statics));
+            (self.surfels).restart(self.grid, statics.into_keys().collect());
+            self.probes.restart(self.grid);
+        }
+        laps.lap("grid");
         self.shadows.reserve(&self.device, inputs.shadow_pool)?;
         let target = match &mut self.target {
             Some(t) if t.fits(&formats, w, h) => t,
@@ -379,6 +407,14 @@ impl Renderer {
             &mut self.commands,
         )?;
         laps.lap("geometry");
+        let addresses = self.geometry.addresses();
+        (self.surfels).capture(&self.device, cb, &self.geometry, addresses.as_ref())?;
+        self.commands.mark("surfels")?;
+        laps.lap("surfels");
+        let budget = if paused { grid::PAUSED } else { grid::MOVING };
+        (self.probes).bake(&self.device, cb, &mut self.surfels, budget)?;
+        self.commands.mark("probes")?;
+        laps.lap("probes");
         let footprints = (self.geometry).footprints(&camera.view_projection, [w, h]);
         laps.lap("need");
         let shading = (self.shade).update(
@@ -401,7 +437,6 @@ impl Renderer {
         // With no frame before, nothing has moved.
         let previous_view_projection =
             (self.film.previous_view_projection()).unwrap_or(unjittered.view_projection);
-        let addresses = self.geometry.addresses();
         let (dome, sun) =
             (self.dome).update(&self.device, &self.store, cb, inputs.sun_threshold)?;
         if inputs.dome_light_camera_visibility {
@@ -452,6 +487,7 @@ impl Renderer {
                 target.depth_copy.address,
                 target.occlusion.address,
                 dome,
+                self.probes.constants(),
             )?;
             self.cull.record(cb, geometry, view);
         }
@@ -536,8 +572,10 @@ impl Renderer {
                 lights: lights.len(),
                 moved: moved.points.len(),
                 transforms: moved.transforms.len(),
+                grid: self.grid,
                 late,
                 call: self.stats.calls,
+                probe_steps: self.probes.recorded,
             },
         };
         if late {
@@ -545,7 +583,7 @@ impl Renderer {
             return Ok(false);
         }
         self.collect(pending, &buffers, &mut aovs)?;
-        Ok(self.shade.settled() && self.film.converged())
+        Ok(self.shade.settled() && self.film.converged() && self.probes.settled())
     }
 
     /// Places the pending frame, but only if `aovs` are the buffers it was drawn for.
@@ -557,6 +595,13 @@ impl Renderer {
     ) -> Result<(), String> {
         let target = (self.target.as_mut()).ok_or("a frame is pending without its target")?;
         let times = self.commands.wait()?;
+        self.surfels.read();
+        let spent = times.spans.iter().find(|(label, _)| *label == "probes");
+        let baked = self.probes.read(spent.map_or(Duration::ZERO, |(_, t)| *t));
+        if let (true, Some((path, file))) = (baked, &mut self.probe_dump) {
+            file.write_all(self.probes.text().as_bytes())
+                .map_err(|e| format!("cannot write PIKA_PROBES file {path}: {e}"))?;
+        }
         let drawn = match (&mut self.view, pending.culled) {
             (Some(view), true) => view.drawn(),
             _ => [0; 2],
@@ -603,6 +648,8 @@ impl Renderer {
             targets,
             materials: self.shade.memory(),
             shadows: self.shadows.memory(),
+            surfels: self.surfels.memory(),
+            probes: self.probes.memory(),
             vram_used,
             vram_budget,
         };
@@ -615,6 +662,10 @@ impl Renderer {
             read_bytes,
             drawn,
             shadow,
+            surfels: self.surfels.held,
+            sky_visibility: self.probes.visibility,
+            invalid_probes: self.probes.invalid,
+            probe_moves: self.probes.moved,
             memory,
         })?;
         self.placed = fits.then_some((pending.buffers, pending.inputs));

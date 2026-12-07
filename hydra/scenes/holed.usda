@@ -1,0 +1,27 @@
+#usda 1.0
+(
+    doc = """sealed.usda with a hole a cell or so wide in the wall behind the camera, the control
+    hydra/engine.py's sealed box must light."""
+    defaultPrim = "world"
+    metersPerUnit = 1
+    upAxis = "Y"
+    subLayers = [@sealed.usda@]
+)
+
+over "world"
+{
+    over "wall" (
+        active = false
+    )
+    {
+    }
+
+    def Mesh "framed"
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4, 4, 4]
+        int[] faceVertexIndices = [0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7]
+        point3f[] points = [(1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1),
+                            (1, 0.3, 0.3), (1, 0.7, 0.3), (1, 0.7, 0.7), (1, 0.3, 0.7)]
+    }
+}

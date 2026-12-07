@@ -8,6 +8,7 @@ usdrecord needs a display.
 
 import collections
 import concurrent.futures
+import functools
 import glob
 import hashlib
 import io
@@ -26,8 +27,9 @@ from pxr import CameraUtil, Gf, Sdf, Tf, Usd, UsdGeom, UsdImagingGL, UsdLux, Usd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCENES = os.path.join(ROOT, "hydra", "images")
-# References kept between runs, one per scene and host.
+# References kept between runs, the `KEPT` each scene and host read last, so branches stay warm.
 STORE = os.path.join(ROOT, "target", "references")
+KEPT = 4
 # Cheap, so every run casts it again to compare with the one stored.
 RECAST = "facing.usda"
 SETTINGS = "/render/settings"
@@ -97,7 +99,7 @@ CONTROLS = ["focal length +0.5 %", "half a pixel right", "aperture cropped", "un
             "metal read as matte", "the sky behind shown as the other host shows it", "the sky behind a level coarser",
             "the sun lifted from the sky behind", "occlusion of twice the reach",
             "directions below the face occluded", "the depth layer as a height field",
-            "reflections occluded as diffuse light",
+            "reflections occluded as diffuse light", "the probes unseen",
             "frame 1's reference"]
 CAGE_DRAWN = ("cage drawn on subdivided meshes", "authored normals on subdivided meshes")
 ACESCG_TO_REC709 = np.array([[1.705051, -0.621792, -0.083259],
@@ -124,6 +126,11 @@ HUSK = Host(("default", "render"), True, True, 57225, True, True)
 USDRECORD_CAMERA_LIGHT = 15000
 CAMERA_LIGHT_ANGLE = 0.53
 CAMERA_LIT = {"headlit"}
+# Controls a scene can't catch. Past crease's reach the probes see the same blockers, so twice the
+# reach changes it too little to catch, and post holds the reach's check. Mapped's floor hides the
+# sky below it from its probes, as occlusion's control does.
+SKIPPED = {"crease": {"occlusion of twice the reach"},
+           "mapped": {"directions below the face occluded"}}
 # `texels` are less the sun, None for a constant sky. `axes` are world directions, a row each.
 # `sun` is the direction toward it and its illuminance. `levels` are the image's, the sun kept.
 Sky = collections.namedtuple("Sky", "prim radiance texels axes sun levels")
@@ -142,6 +149,8 @@ BACKGROUND = 8192
 SHOWN = {"background"}
 # Pika's default pika:occlusionDistance (hydra/plugin.cpp).
 OCCLUSION_DISTANCE = 1.5
+# shaders/view.slang's, the roughnesses a reflection fades to matte between.
+REFLECTION_ROUGHEST, REFLECTION_MATTE = 0.6, 0.9
 # How far Pika's mean open share over a band may be from the reference's: half of one of 32
 # sectors over a half circle, at the steepest cosine weight.
 OPEN = math.pi / 64
@@ -1229,6 +1238,50 @@ def skylight(sky, n):
 OPEN_GRID = (np.stack(np.meshgrid(np.arange(32), np.arange(32)), -1).reshape(-1, 2) + 0.5) / 32
 # Open shares by what they are cast from, since most controls move no surface.
 OPENS = {}
+Probes = collections.namedtuple("Probes", "origin cell cells points valid l1")
+
+
+def baked(path):
+    """The last bake in a PIKA_PROBES file, its L1 rounded to half precision as Pika stores it, or
+    None if there was none."""
+    with open(path) as f:
+        bakes = f.read().split("bake ")[1:]
+    if not bakes:
+        return None
+    head, *rows = bakes[-1].strip().split("\n")
+    head = head.split()
+    table = np.array([r.split() for r in rows], float)
+    cells = np.array(head[4:], int)
+    if len(table) != cells.prod():
+        raise ValueError(f"{path}: {len(table)} probes for {cells} cells")
+    return Probes(np.array(head[:3], float), float(head[3]), cells, table[:, :3], table[:, 3],
+                  table[:, 4:].astype(np.float16).astype(float))
+
+
+def sky_visibility(probes, p, n, plane, control):
+    """frame.slang's: L1 from the 8 probes around each point, half a cell off its face."""
+    if probes is None or control == "the probes unseen":
+        return np.tile((1.0, 0.0, 0.0, 0.0), (len(p), 1))
+    p = p + probes.cell / 2 * plane
+    c = (p - probes.origin) / probes.cell - 0.5
+    low = np.clip(np.floor(c).astype(int), 0, probes.cells - 2)
+    f = np.clip(c - low, 0, 1)
+    total, sum = np.zeros(len(p)), np.zeros((len(p), 4))
+    for i in range(8):
+        o = np.array((i & 1, i >> 1 & 1, i >> 2 & 1))
+        q = low + o
+        k = (q[:, 2] * probes.cells[1] + q[:, 1]) * probes.cells[0] + q[:, 0]
+        to = probes.points[k] - p
+        length = np.linalg.norm(to, axis=-1)
+        facing = np.where(length > 0, (dot(to, n) / np.maximum(length, 1e-30) + 1) / 2, 1)
+        w = np.where(o == 1, f, 1 - f).prod(axis=1) * probes.valid[k] * facing ** 2
+        sum += w[:, None] * probes.l1[k]
+        total += w
+    return np.where(total[:, None] > 0, sum / np.maximum(total, 1e-30)[:, None], (1.0, 0.0, 0.0, 0.0))
+
+
+def lobe_visibility(v, n):
+    return np.clip(v[:, 0] + 2 / 3 * dot(v[:, 1:], n), 0, 1)
 
 
 def blockers(p, face, own, polygons, world, reach):
@@ -1444,25 +1497,26 @@ def frustum(stage, time, width, height, focal, policy):
     return f
 
 
-def reference(stage, time, width, height, host, lowered, lit, thin, control=None, centre=None, base=None):
+def reference(stage, time, width, height, host, lowered, lit, thin, probes, control=None, centre=None,
+              base=None):
     if control is None and centre is not None:
         image = dict(centre)
     else:
-        image = trace(stage, time, width, height, 1, host, lowered, lit,
+        image = trace(stage, time, width, height, 1, host, lowered, lit, probes,
                       None if control == "depth and normals off centre" else control)
     if control == "depth and normals off centre":
-        off = trace(stage, time, width, height, 1, host, lowered, lit, control)
+        off = trace(stage, time, width, height, 1, host, lowered, lit, probes, control)
         image["depth"], image["normal"] = off["depth"], off["normal"]
     radius = FILTER_RADIUS / 2 if control == "filter of half the radius" else FILTER_RADIUS
     same = base is not None and radius == FILTER_RADIUS and all(
-        np.array_equal(image[k], centre[k]) for k in ("color", "face", "shadow", "bounds", "cell"))
+        np.array_equal(image[k], centre[k]) for k in ("color", "face", "shadow", "bounds", "cell", "turned"))
     traced = (image["textured"] or thin) and control != "unfiltered"
     if traced and same:
         for k in ("color", "bounds", "soft", "occlusion", "occluded", "mixed"):
             image[k] = base[k]
         return image
     if traced:
-        fine = trace(stage, time, width * RAYS, height * RAYS, RAYS, host, lowered, lit, control)
+        fine = trace(stage, time, width * RAYS, height * RAYS, RAYS, host, lowered, lit, probes, control)
         filtered(image, fine, radius)
     elif base is not None and all(np.array_equal(image[k], centre[k]) for k in ("face", "shadow")):
         image["mixed"] = base["mixed"]
@@ -1474,6 +1528,8 @@ def reference(stage, time, width, height, host, lowered, lit, thin, control=None
     # Pika's shadow edges stray up to a map texel, a pixel, from the rays', and the filter spreads
     # them further.
     image["mixed"] |= edges(image["shadow"], 2)
+    if not traced:
+        image["mixed"] |= image["stepped"] | edges(image["stepped"])
     # An edge pixel sees a sliver past its outermost rays, and nothing past the image.
     image["mixed"][[0, -1], :] = True
     image["mixed"][:, [0, -1]] = True
@@ -1531,7 +1587,7 @@ def filtered(image, fine, radius):
     image["soft"] = np.logical_or.reduce([v for _, v in windows(fine["soft"], k)])
     image["occlusion"] = sum(w * v for w, v in windows(fine["occlusion"], k)) / total
     image["occluded"] = np.logical_or.reduce([v for _, v in windows(fine["occluded"], k)])
-    image["mixed"] = mixed(fine, image, ("face", "shadow", "cell")) | stepped(fine["color"])
+    image["mixed"] = mixed(fine, image, ("face", "shadow", "cell", "turned")) | stepped(fine["color"])
 
 
 # By the fraction of a pixel.
@@ -1577,7 +1633,7 @@ def coverage(stage, time, width, height, host, control=None):
     return out
 
 
-def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
+def trace(stage, time, width, height, scale, host, lowered, lit, probes, control=None):
     f, to_clip, tris = view(stage, time, width, height, host, control)
     fixed = host.holds_camera_light != (control == "camera light held as the other host holds it")
     focal, policy = lens(control)
@@ -1603,8 +1659,12 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
         "occluded": np.zeros((height, width), bool),
         "occlusion": np.zeros((height, width, 2, 3)),
         "shiny": np.zeros((height, width), bool),
+        # Pixels the probes' blend steps across, and so not compared.
+        "stepped": np.zeros((height, width), bool),
         # The step of its look's image a pixel lies in, 0 for none.
         "cell": np.zeros((height, width), np.int64),
+        # 1 where MaterialX turned the normal toward the eye, which steps the probes' lobe.
+        "turned": np.zeros((height, width), np.int64),
         "textured": False,
     }
     sky = dome(stage, time, host, control)
@@ -1697,7 +1757,8 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
         shade[mapped] = perturbed[mapped]
     # MaterialX's BSDFs turn a normal facing away from the eye toward it before lighting.
     facing = shade
-    facing[dot(facing, toward) < 0] *= -1
+    turned = dot(facing, toward) < 0
+    facing[turned] *= -1
     shine, low, high = np.zeros((3, len(p), 3))
     paths = [tris[k]["face"][0] for k in i]
     # Two bits a light.
@@ -1712,7 +1773,10 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
             raise ValueError("a rough metal has a closed form only under a dome light with no image")
         if sky:
             reflected[shiny] = mirrored(sky, facing[shiny], toward[shiny])
+    albedo = np.array([l.albedo for l in looks])[i]
     ambient, clear, gloss = np.zeros((len(p), 3)), np.ones((len(p), 1)), np.ones((len(p), 1))
+    rayed = clear, gloss
+    stepped = np.zeros(len(p), bool)
     if sky:
         authored = stage.GetPrimAtPath(SETTINGS).GetAttribute("pika:occlusionDistance")
         reach = authored.Get() if host.settings and authored else OCCLUSION_DISTANCE
@@ -1729,7 +1793,25 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
                                      plane[shiny], polygons[i][shiny], polygons, world, reach)
             # A reflection's open share steps where its rays pass an edge, as a texture does.
             image["textured"] |= bool(((gloss[shiny] > 0) & (gloss[shiny] < 1)).any())
+        # Pika takes the less open of its occlusion and the probes' visibility, which reaches past it.
+        rayed = clear, gloss
+        v = sky_visibility(probes, p, facing, plane, control)
+        lobe = lobe_visibility(v, facing)
+        clear = np.minimum(clear, lobe[:, None])
+        matte = np.clip((metal - REFLECTION_ROUGHEST) / (REFLECTION_MATTE - REFLECTION_ROUGHEST), 0, 1)
+        mean = np.clip(v[:, 0], 0, 1)
+        seen = np.where(shiny, mean + (lobe - mean) * matte, 1)
+        gloss = np.minimum(gloss, seen[:, None])
         ambient = skylight(sky, facing)
+        # Where the probes' blend bends sharply, as under thin surfaces, Pika's filtered pixel parts
+        # from its centre by the bend times half the filter's variance, a pixel either side.
+        bend = 0
+        for k in range(2):
+            ahead = np.einsum("nc,ncj->nj", around[:, k], world[i])
+            bend += np.abs(sum(lobe_visibility(sky_visibility(probes, q, facing, plane, control), facing)
+                               for q in (ahead, 2 * p - ahead)) - 2 * lobe)
+        spread = (FILTER_SIGMA * FILTER_RADIUS) ** 2 / 2
+        stepped = bend * spread * (albedo * ambient).max(axis=1) > TOLERANCE["color"] / 2
         shine, low, high = shine + ambient * clear, low + ambient * clear, high + ambient * clear
     for bit, (d, e, sin, left) in enumerate(found):
         partly = (left > 0) & (left < 1)
@@ -1744,7 +1826,6 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
     limit = np.array([180 if l.facing is None else l.facing for l in looks])[i]
     if (dot(facing, toward) < np.cos(np.radians(limit))).any():
         raise ValueError("a surface is seen from further round than the angle its closed form holds within")
-    albedo = np.array([l.albedo for l in looks])[i]
     emission = np.array([l.emission for l in looks])[i]
     emitted = emission + sampled("image")[0] + reflected * gloss
     color = np.c_[albedo * shine + emitted, np.ones(len(p))]
@@ -1754,6 +1835,7 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
         depth = 1 - depth
     image["color"][hit] = color
     image["cell"][hit] = cells
+    image["turned"][hit] = turned
     image["depth"][hit] = depth
     image["normal"][hit] = n
     image["face"][hit] = polygons[i]
@@ -1764,8 +1846,10 @@ def trace(stage, time, width, height, scale, host, lowered, lit, control=None):
     dark = albedo * (shine - ambient * clear) + emitted - reflected * gloss
     image["occlusion"][hit] = np.stack([dark, dark + albedo * ambient + reflected], 1)
     image["shiny"][hit] = shiny
-    partly = ((clear > 0) & (clear < 1))[:, 0] & albedo.any(axis=1)
-    image["occluded"][hit] = partly | ((gloss > 0) & (gloss < 1))[:, 0] & shiny
+    image["stepped"][hit] = stepped
+    # Only the rays' share is a band: Pika's probes are compared exactly.
+    partly = ((rayed[0] > 0) & (rayed[0] < 1))[:, 0] & albedo.any(axis=1)
+    image["occluded"][hit] = partly | ((rayed[1] > 0) & (rayed[1] < 1))[:, 0] & shiny
     if control == "penumbrae wholly shadowed":
         # Their bounds meet, which leaves no share to compare.
         image["color"][..., :3] = np.where(image["soft"][..., None], bounds[..., 0, :], image["color"][..., :3])
@@ -1961,6 +2045,7 @@ def husk(scene, out, times):
     log = os.path.join(out, f"{name}.husk.log")
     env = budget(name)
     env["PIKA_STATS"] = os.path.join(out, f"{name}.husk.stats")
+    env["PIKA_PROBES"] = os.path.join(out, f"{name}.husk.probes")
     headlight = [] if name in CAMERA_LIT else ["--headlight", "none"]
     with open(log, "w") as f:
         subprocess.run(["husk", "-V", "1", "-R", "Pika", "-s", SETTINGS, "--disable-motionblur", *headlight,
@@ -2023,27 +2108,31 @@ def usdrecord(scene, out, width, times, host):
                         "--imageWidth", str(width), "--colorCorrectionMode", "disabled",
                         "--frames", f"{times[0]}:{times[-1]}",
                         scene, os.path.join(out, f"{stem}.usdrecord.#.exr")],
-                       stdout=f, stderr=subprocess.STDOUT, check=True, env=budget(name))
+                       stdout=f, stderr=subprocess.STDOUT, check=True,
+                       env=budget(name) | {"PIKA_PROBES": os.path.join(out, f"{stem}.usdrecord.probes")})
     return {t: read(os.path.join(out, f"{stem}.usdrecord.{t}.exr")) for t in times}, log
 
 
-def references(scene, width, height, host):
+def references(scene, width, height, host, log):
+    """`log` is the render's, beside which its probes lie."""
     stage = Usd.Stage.Open(scene)
+    probes = baked(log.replace(".log", ".probes"))
     name = os.path.splitext(os.path.basename(scene))[0]
     lowered, lit, thin = name in BUDGET, name in CAMERA_LIT, name in THIN
     controls = [c for c in CONTROLS if c != "frame 1's reference"]
     out = {}
     for t in times(stage):
-        centre = trace(stage, t, width, height, 1, host, lowered, lit)
-        base = reference(stage, t, width, height, host, lowered, lit, thin, None, centre)
-        out[t] = {None: base} | {c: reference(stage, t, width, height, host, lowered, lit, thin, c, centre, base)
+        centre = trace(stage, t, width, height, 1, host, lowered, lit, probes)
+        base = reference(stage, t, width, height, host, lowered, lit, thin, probes, None, centre)
+        out[t] = {None: base} | {c: reference(stage, t, width, height, host, lowered, lit, thin, probes, c,
+                                               centre, base)
                                  for c in controls}
     return out
 
 
-def stored_references(scene, width, height, host):
-    """`references` and whether the store held them. An entry is named for everything the cast
-    reads, so none can go stale."""
+def entry(scene, width, height, host, log):
+    """The store's path for `scene`'s references, named for everything the cast reads, the render's
+    probes included, so none can go stale."""
     slot = hashlib.sha256(repr((width, height, host, sys.executable, sys.version, mx.getVersionString(),
                                 np.__version__, oiio.__version__, Usd.GetVersion(),
                                 os.environ["MATERIALX"])).encode()).hexdigest()[:12]
@@ -2053,22 +2142,33 @@ def stored_references(scene, width, height, host):
         with open(path, "rb") as f:
             data = f.read()
         files.update(f"{os.path.relpath(path, ROOT)} {len(data)}\n".encode() + data)
-    prefix = f"{os.path.basename(scene)[:-5]}.{slot}."
-    path = os.path.join(STORE, prefix + files.hexdigest()[:16])
+    with open(log.replace(".log", ".probes"), "rb") as f:
+        data = f.read()
+    files.update(f"probes {len(data)}\n".encode() + data)
+    return os.path.join(STORE, f"{os.path.basename(scene)[:-5]}.{slot}.{files.hexdigest()[:16]}")
+
+
+def stored_references(scene, width, height, host, log):
+    """`references` and whether the store held them."""
+    path = entry(scene, width, height, host, log)
+    prefix = path[:path.rindex(".") + 1]
     try:
         with open(path, "rb") as f:
-            return unpack(f.read()), True
+            out = unpack(f.read())
+        os.utime(path)
+        return out, True
     except (OSError, EOFError, KeyError, pickle.UnpicklingError, zlib.error):
         pass
-    out = references(scene, width, height, host)
+    out = references(scene, width, height, host, log)
     os.makedirs(STORE, exist_ok=True)
     temporary = f"{path}.{os.getpid()}"
     with open(temporary, "wb") as f:
         f.write(pack(out))
     os.replace(temporary, path)
-    for old in glob.glob(os.path.join(STORE, glob.escape(prefix) + "*")):
-        if old != path and "." not in os.path.basename(old)[len(prefix):]:
-            os.remove(old)
+    kept = [p for p in glob.glob(os.path.join(STORE, glob.escape(prefix) + "*"))
+            if "." not in os.path.basename(p)[len(prefix):]]
+    for old in sorted(kept, key=os.path.getmtime, reverse=True)[KEPT:]:
+        os.remove(old)
     return out, False
 
 
@@ -2109,15 +2209,23 @@ def same(a, b):
     return a == b
 
 
-def recast(size):
+def recast(size, host, log):
     """A stored reference is the one a fresh cast gives, and its frames swapped are not."""
     scene = os.path.join(SCENES, RECAST)
-    stored, _ = stored_references(scene, *size, usdrecord_host())
-    fresh = references(scene, *size, usdrecord_host())
+    stored, _ = stored_references(scene, *size, host, log)
+    fresh = references(scene, *size, host, log)
     failures = [] if same(stored, fresh) else [f"{RECAST}'s stored reference differs from a fresh cast"]
     if same(dict(zip(stored, reversed(stored.values()))), fresh):
         failures.append(f"the control '{RECAST}'s frames swapped' matches a fresh cast")
     return failures
+
+
+def lazily(compute, *args):
+    """A call giving `stored_references(*args)`. A stored entry is read only when called, so one
+    scene's references are held at a time, and a missing one is cast in `compute` now."""
+    if os.path.exists(entry(*args)):
+        return functools.partial(stored_references, *args)
+    return compute.submit(stored_references, *args).result
 
 
 def differs(stage, host):
@@ -2148,7 +2256,7 @@ def warned(log, name, capped, lowered, pooled):
     return failures
 
 
-def check(name, renders, references, aovs):
+def check(name, renders, references, aovs, skipped=()):
     failures = []
     changed = set()
     times = sorted(renders)
@@ -2164,7 +2272,7 @@ def check(name, renders, references, aovs):
     print(f"  control 'a NaN on an edge': {'fails, as it must' if caught else 'PASSES'}")
     if not caught:
         failures.append(f"{name}: the control 'a NaN on an edge' passes")
-    for control in CONTROLS:
+    for control in (c for c in CONTROLS if c not in skipped):
         frame = times[0] if control == "frame 1's reference" else t
         perturbed = references[frame][None if frame != t else control]
         if not compare(perturbed, references[t][None], aovs):
@@ -2190,7 +2298,6 @@ def main():
         # The pool forks at its first job, which must be before the render threads start.
         compute.submit(len, scenes).result()
         husked = scenes if shutil.which("husk") else []
-        refs = {s: compute.submit(stored_references, s, *sizes[s], HUSK) for s in husked}
         husks = {s: render.submit(husk, s, out, times(stages[s])) for s in husked}
         again = os.path.join(out, "again")
         os.makedirs(again, exist_ok=True)
@@ -2200,42 +2307,57 @@ def main():
         hosts = {s: [usdrecord_host()] + [shown] * (os.path.basename(s)[:-5] in SHOWN) for s in scenes}
         records = {(s, host): render.submit(usdrecord, s, out, sizes[s][0], times(stages[s]), host)
                    for s in scenes for host in hosts[s]} if record else {}
+        # A reference shades with the probes its render baked.
+        scene_of = {job: s for s, job in husks.items()}
+        refs = {}
+        for job in concurrent.futures.as_completed(husks.values()):
+            s = scene_of[job]
+            refs[s] = lazily(compute, s, *sizes[s], HUSK, job.result()[1])
         recorded = {}
         for (s, host), job in records.items():
             # usdrecord takes the image's height from the camera's aspect.
             shape = next(iter(job.result()[0].values()))["color"].shape
             if (s not in refs or shape[:2] != sizes[s][::-1] or differs(stages[s], host)
                     or os.path.basename(s)[:-5] in CAMERA_LIT):
-                recorded[s, host] = compute.submit(stored_references, s, shape[1], shape[0], host)
+                recorded[s, host] = lazily(compute, s, shape[1], shape[0], host, job.result()[1])
+        facing = os.path.join(SCENES, RECAST)
+        recast_log = (records[facing, usdrecord_host()].result()[1] if record
+                      else husks[facing].result()[1] if husked else None)
         failures = []
         changed = set()
+        jobs = len(refs) + len(recorded)
+        held = 0
         for s in scenes:
             name = os.path.splitext(os.path.basename(s))[0]
             if s in husks:
-                renders, log = husks[s].result()
+                renders, log = husks.pop(s).result()
                 print(f"{name} in husk ({log}):")
-                f, c = check(name, renders, refs[s].result()[0], ["color", "depth", "normal"])
+                cast, hit = refs.pop(s)()
+                held += hit
+                f, c = check(name, renders, cast, ["color", "depth", "normal"],
+                             SKIPPED.get(name, ()))
                 failures += f + warned(log, name, CAPPED.get(name, 0), budget_warnings(name), POOLED.get(name, 0))
                 frames = stats(log.replace(".husk.log", ".husk.stats"))
                 failures += blurred(frames, name) + cached(frames, name)
                 if s in agains:
-                    failures += repeated(name, renders, agains[s].result()[0])
+                    failures += repeated(name, renders, agains.pop(s).result()[0])
                 changed |= c
             for host in hosts[s] if record else []:
-                renders, log = records[s, host].result()
+                renders, log = records.pop((s, host)).result()
                 label = "usdrecord, the sky shown" if host.shows_sky else "usdrecord"
                 print(f"{name} in {label} ({log}):")
-                reference = (recorded.get((s, host)) or refs[s]).result()[0]
-                failures += check(f"{name} ({label})", renders, reference, ["color"])[0]
+                reference, hit = recorded.pop((s, host), lambda: (cast, 0))()
+                held += hit
+                failures += check(f"{name} ({label})", renders, reference, ["color"], SKIPPED.get(name, ()))[0]
                 failures += warned(log, f"{name} ({label})", 0, budget_warnings(name), 0)
-        jobs = list(refs.values()) + list(recorded.values())
-        print(f"references: {sum(j.result()[1] for j in jobs)} of {len(jobs)} from {STORE}")
-    failures += recast(sizes[os.path.join(SCENES, RECAST)])
+        print(f"references: {held} of {jobs} from {STORE}")
+    if recast_log:
+        failures += recast(sizes[facing], usdrecord_host() if record else HUSK, recast_log)
     # Some controls change only depth or normals, which only husk's images hold.
     for control in CONTROLS if husked else []:
         if control not in changed:
             failures.append(f"the control '{control}' changes no scene's reference")
-    if not husked and not records:
+    if not husked and not record:
         failures.append("no host rendered: husk is not on PATH and usdrecord was not asked for")
     if not husked:
         print("husk is not on PATH: depth, normals and husk's stats were not checked")

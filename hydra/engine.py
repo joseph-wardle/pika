@@ -1,12 +1,16 @@
 """Checks what a host sees of Pika through UsdImagingGL
 
-    python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda>
+    python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
+        <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda> <sealed.usda> \
+        <holed.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
 
 import glob
+import math
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -22,6 +26,22 @@ SIZE = 64
 PATIENCE = 60
 # src/film.rs SAMPLES.
 SAMPLES = 64
+# src/surfel.rs PER_CELL and RESERVE.
+PER_CELL = 4
+RESERVE = 1 << 22
+# Of the lidless box's mean visibility, for the lists' width and the few directions.
+OPENING = 0.05
+# The partitions' layers of probes, of the 40 cubed, within the box: the one past the single wall
+# each moves 0.4 of a cell, and the enclosed one's moves don't count.
+LAYER = 38 * 38
+MOVED = LAYER * 0.4
+MOVING = 0.01
+# The sealed box's mean inside, in 8-bit levels.
+SEALED = 1
+# src/grid.rs STEPS, a bake's steps.
+STEPS = 128
+# Calls a converged still is rendered again, which must draw nothing.
+STILL = 8
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
 # 8-bit levels.
 ROUGHNESS = 0.45
@@ -222,7 +242,189 @@ def cached(path, fbo):
     print(f"engine: a fresh cache compiled {counts[0]} shaders, a second session 0, a cut one 1")
 
 
-def main(clay, painted, mipped, penumbra, trough):
+def surfels(path, fbo):
+    """The surfels held and their spacing uncoarsened, once a fresh session converges."""
+    engine, stage, params = scene(path)
+    converge(engine, stage, params, fbo)
+    stats = engine.GetRenderStats()
+    return stats["surfels"], stats["grid_cell"] / PER_CELL
+
+
+def captures(floor, floors, fbo):
+    """A unit floor takes one surfel per square of the spacing, and a stack of floors that would
+    overflow the reserve is captured coarser to fit it."""
+    held, spacing = surfels(floor, fbo)
+    expected = 1 / spacing**2
+    if abs(held / expected - 1) > 0.01:
+        sys.exit(f"engine: the unit floor took {held} surfels, not {expected:.0f}")
+    print(f"engine: the unit floor took {held} surfels, {expected:.0f} expected")
+    held, spacing = surfels(floors, fbo)
+    if 200 / spacing**2 <= RESERVE:
+        sys.exit(f"engine: the control failed: 200 floors at {spacing} fit the reserve")
+    if not RESERVE / 2 < held <= RESERVE:
+        sys.exit(f"engine: the stacked floors took {held} surfels, not over half the reserve of {RESERVE}")
+    print(f"engine: the stacked floors would take {200 / spacing**2:.0f} surfels, and took {held}")
+
+
+def face(p, axis, at):
+    """The fraction of the sphere a face of the unit box, on the plane p[axis] = at, fills."""
+    h = abs(p[axis] - at)
+    x, z = (p[a] for a in range(3) if a != axis)
+
+    def corner(a, b):
+        return math.atan(a * b / (h * math.sqrt(a * a + b * b + h * h)))
+
+    x0, x1, z0, z1 = -x, 1 - x, -z, 1 - z
+    return (corner(x1, z1) - corner(x0, z1) - corner(x1, z0) + corner(x0, z0)) / (4 * math.pi)
+
+
+def seen(p, lidded):
+    """The sky a point sees past the unit box, whose top, y = 1, is open unless `lidded`."""
+    if all(0 < v < 1 for v in p):
+        return 0 if lidded else face(p, 1, 1)
+    # Outside, the faces turned toward the point make the box's outline, the open top's too.
+    hidden = sum(face(p, axis, at) for axis in range(3) for at in (0, 1)
+                 if (p[axis] - at) * (at - 0.5) > 0)
+    return 1 - hidden
+
+
+def sky(stats, cells, cell, lidded):
+    """The probes' mean sky visibility, and the expected, with the grid a cell past the box."""
+    centres = [[(1 - n * cell) / 2 + (i + 0.5) * cell for i in range(n)] for n in cells]
+    expected = sum(seen((x, y, z), lidded) for x in centres[0] for y in centres[1] for z in centres[2])
+    return stats["sky_visibility"], expected / (cells[0] * cells[1] * cells[2])
+
+
+def probes(path, fbo):
+    """The stats once a fresh session converges, and the grid."""
+    engine, stage, params = scene(path)
+    converge(engine, stage, params, fbo)
+    stats = engine.GetRenderStats()
+    return stats, [int(stats[k]) for k in ("grid_x", "grid_y", "grid_z")], stats["grid_cell"]
+
+
+def sees(box, lidless, partitions, fbo):
+    """The probes inside a closed box see no sky, and those inside an open box the opening's solid
+    angle, while those a cell outside see past the box. Walls across the closed box enclose a layer
+    of probes and move another out, where the box alone neither encloses nor moves any."""
+    stats, cells, cell = probes(box, fbo)
+    visibility, expected = sky(stats, cells, cell, True)
+    if abs(visibility / expected - 1) > OPENING:
+        sys.exit(f"engine: the closed box's probes see {visibility} of the sky, not {expected:.3f}")
+    print(f"engine: the closed box's {cells} probes see {visibility} of the sky, {expected:.3f} expected")
+    invalid, moves = stats["invalid_probes"], stats["probe_moves"]
+    if invalid != 0 or moves >= 1:
+        sys.exit(f"engine: the closed box has {invalid} invalid probes and moved them {moves} cells")
+    print(f"engine: the closed box has no invalid probes and moved them {moves} cells")
+    walled, _, _ = probes(partitions, fbo)
+    invalid, moves = walled["invalid_probes"], walled["probe_moves"]
+    if invalid != LAYER or abs(moves / MOVED - 1) > MOVING:
+        sys.exit(f"engine: the walls left {invalid} probes invalid, not {LAYER}, "
+                 f"and moved them {moves} cells, not {MOVED:.0f}")
+    print(f"engine: the walls left {invalid} probes invalid and moved them {moves} cells, "
+          f"{MOVED:.0f} expected")
+    visibility, expected = sky(*probes(lidless, fbo), False)
+    if abs(visibility / expected - 1) > OPENING:
+        sys.exit(f"engine: the lidless box's probes see {visibility} of the sky, not {expected:.3f}")
+    print(f"engine: the lidless box's probes see {visibility} of the sky, {expected:.3f} expected")
+
+
+def mean_level(path, fbo):
+    """The mean 8-bit green the scene's camera sees once a fresh session converges."""
+    engine, stage, params = scene(path)
+    frustum = UsdGeom.Camera(stage.GetPrimAtPath("/world/camera")).GetCamera(params.frame).frustum
+    engine.SetCameraState(frustum.ComputeViewMatrix(), frustum.ComputeProjectionMatrix())
+    converge(engine, stage, params, fbo)
+    image = pixels(fbo)
+    return sum(p >> 8 & 255 for p in image) / len(image)
+
+
+def dark(sealed, holed, fbo):
+    """A box a few cells across, sealed under a bright dome, is dark inside, and lit through a
+    hole in the wall behind the camera. The probes' blend still reaches a cell past the walls
+    there, so dark is under a level of 255 on average, not black."""
+    lit = mean_level(holed, fbo)
+    if lit < 2 * SEALED:
+        sys.exit(f"engine: the control failed: the holed box is {lit:.2f} of 255 inside")
+    level = mean_level(sealed, fbo)
+    if level >= SEALED:
+        sys.exit(f"engine: the sealed box lets in light, {level:.2f} of 255 on average")
+    print(f"engine: the sealed box is {level:.2f} of 255 inside, the holed one {lit:.2f}")
+
+
+def baked(path, fbo):
+    """A fresh session's probes, as PIKA_PROBES writes them."""
+    with tempfile.NamedTemporaryFile(suffix=".probes") as f:
+        os.environ["PIKA_PROBES"] = f.name
+        engine, stage, params = scene(path)
+        converge(engine, stage, params, fbo)
+        del engine
+        del os.environ["PIKA_PROBES"]
+        return f.read()
+
+
+def repeats(partitions, fbo):
+    """Two sessions bake the same probes to the bit, though the surfels' order in a list is not."""
+    first, second = baked(partitions, fbo), baked(partitions, fbo)
+    if not first:
+        sys.exit("engine: no probes were baked")
+    if first != second:
+        sys.exit("engine: two sessions baked different probes")
+    head, row, rest = first.split(b"\n", 2)
+    x, others = row.split(b" ", 1)
+    step = struct.unpack("<f", struct.pack("<i", struct.unpack("<i", struct.pack("<f", float(x)))[0] + 1))[0]
+    if b"\n".join([head, f"{step!r} ".encode() + others, rest]) == first:
+        sys.exit("engine: the control failed: a probe moved a float step baked the same")
+    print(f"engine: two sessions baked the same {len(first.splitlines()) - 1} probes")
+
+
+def bake_steps(path, fbo, edit=None):
+    """Each frame's bake steps in a fresh session until it converges, with `edit(stage, params)`
+    made after the first frame that bakes, and the session."""
+    engine, stage, params = scene(path)
+    steps = []
+    deadline = time.monotonic() + PATIENCE
+    while True:
+        frame(engine, stage, params, fbo)
+        steps.append(int(engine.GetRenderStats()["probe_steps"]))
+        if edit and steps[-1]:
+            edit(stage, params)
+            edit = None
+        if engine.IsConverged():
+            return steps, (engine, stage, params)
+        if time.monotonic() > deadline:
+            sys.exit(f"engine: the bake did not converge in {PATIENCE} s")
+
+
+def nudged(stage, params):
+    attribute = UsdGeom.Mesh(stage.GetPrimAtPath("/world/walls")).GetPointsAttr()
+    attribute.Set([p + Gf.Vec3f(0, 0, 0.01) for p in attribute.Get()])
+
+
+def guides(stage, params):
+    params.showGuides = True
+
+
+def slices(partitions, fbo):
+    """A still view's bake runs once, one untimed step then the rest in the budget, and then draws
+    nothing. A static mesh moved or the render tags changed mid-bake starts it again. The scene is
+    too small for the budget to split the rest."""
+    steps, (engine, stage, params) = bake_steps(partitions, fbo)
+    if [s for s in steps if s] != [1, STEPS - 1]:
+        sys.exit(f"engine: a still bake took {steps} steps a frame, not 1 then {STEPS - 1}")
+    drawn = engine.GetRenderStats()["frames"]
+    for _ in range(STILL):
+        frame(engine, stage, params, fbo)
+    if not engine.IsConverged() or engine.GetRenderStats()["frames"] != drawn:
+        sys.exit("engine: a converged still bake drew again")
+    for name, edit in (("a static mesh moved", nudged), ("guides shown", guides)):
+        restarted, _ = bake_steps(partitions, fbo, edit)
+        if sum(restarted) <= STEPS:
+            sys.exit(f"engine: the control failed: with {name} mid-bake, it took {sum(restarted)} steps")
+    print(f"engine: a still bake took 1 step then {STEPS - 1}, then drew nothing")
+
+
+def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -310,9 +512,14 @@ def main(clay, painted, mipped, penumbra, trough):
     print(f"engine: the cap changed to 4 released the held raise in {frames} frames")
     accumulates(penumbra, fbo)
     settles(trough, fbo)
+    captures(floor, floors, fbo)
+    sees(box, lidless, partitions, fbo)
+    dark(sealed, holed, fbo)
+    repeats(partitions, fbo)
+    slices(partitions, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 6:
+    if len(sys.argv) != 13:
         sys.exit(__doc__)
     main(*sys.argv[1:])

@@ -1,0 +1,85 @@
+#usda 1.0
+(
+    doc = """A clay wall under a constant dome light, normal-mapped by bake/fixtures/steep.exr as mapped.usda's floor is, its mapped hemisphere dipping below the face, with nothing within occlusion's reach. Two specks 300 units behind the camera stretch the probe grid to cells of about 3 units, which see nothing of the tilt, so occlusion, not the probes, is the darker and its directions below the face show. Frame 2 draws the camera in."""
+    subLayers = [@settings.usda@]
+    startTimeCode = 1
+    endTimeCode = 2
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Camera "camera"
+{
+    float focalLength = 35
+    float horizontalAperture = 36
+    float verticalAperture = 20.25
+    float2 clippingRange = (0.1, 100)
+    double3 xformOp:translate.timeSamples = {
+        1: (0, 0.6, -2.4),
+        2: (0, 0.6, -1.6),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+
+def Mesh "wall" (prepend apiSchemas = ["MaterialBindingAPI"])
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(-1.6, -0.4, -6.4), (1.6, -0.4, -6.4), (1.6, 1.6, -6.4), (-1.6, 1.6, -6.4)]
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+        interpolation = "vertex"
+    )
+    rel material:binding = </clay>
+}
+
+def Mesh "specks"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3, 3]
+    int[] faceVertexIndices = [0, 1, 2, 3, 4, 5]
+    point3f[] points = [(-300, 0, 300), (-299.99, 0, 300), (-300, 0.01, 300),
+                        (300, 0, 300), (300.01, 0, 300), (300, 0.01, 300)]
+}
+
+def Material "clay"
+{
+    token outputs:surface.connect = </clay/surface.outputs:out>
+
+    def Shader "surface"
+    {
+        uniform token info:id = "ND_standard_surface_surfaceshader"
+        float inputs:base = 1
+        color3f inputs:base_color = (0.18, 0.18, 0.18)
+        float inputs:specular = 0
+        float3 inputs:normal.connect = </clay/map.outputs:out>
+        token outputs:out
+    }
+
+    def Shader "map"
+    {
+        uniform token info:id = "ND_normalmap_float"
+        float3 inputs:in.connect = </clay/image.outputs:out>
+        float3 outputs:out
+    }
+
+    def Shader "image"
+    {
+        uniform token info:id = "ND_image_vector3"
+        asset inputs:file = @../../bake/fixtures/steep.exr@
+        float2 inputs:texcoord.connect = </clay/st.outputs:out>
+        float3 outputs:out
+    }
+
+    def Shader "st"
+    {
+        uniform token info:id = "ND_geompropvalue_vector2"
+        string inputs:geomprop = "st"
+        float2 outputs:out
+    }
+}
+
+def DomeLight "dome"
+{
+    float inputs:intensity = 1
+}

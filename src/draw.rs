@@ -330,29 +330,18 @@ fn mesh_instances(
     range: &Range,
     tags: &[String],
 ) -> Vec<Instance> {
-    let (Some(true), Some(instancing), Some(transform), Some(topology)) = (
-        mesh.visible,
-        &mesh.instancing,
-        &mesh.transform,
-        &mesh.topology,
-    ) else {
+    let Some(topology) = &mesh.topology else {
         return Vec::new();
     };
-    let tagged = (mesh.render_tag.as_ref()).is_some_and(|t| tags.contains(t));
-    if range.index_count == 0 || !(tagged || tags.is_empty()) {
+    if range.index_count == 0 {
         return Vec::new();
     }
-    let placed = match instancing {
-        None => vec![(*transform, Mask::default())],
-        Some(i) => match instances(instancers, links, i) {
-            Ok(p) => (p.iter())
-                .map(|(m, l)| (multiply(transform, m), *l))
-                .collect(),
-            Err(e) => {
-                eprintln!("pika: warning: {}: {e}; not drawn", mesh.path);
-                return Vec::new();
-            }
-        },
+    let placed = match placements(instancers, links, mesh, tags) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("pika: warning: {}: {e}; not drawn", mesh.path);
+            return Vec::new();
+        }
     };
     let link = links.mesh(mesh);
     (placed.iter())
@@ -360,7 +349,33 @@ fn mesh_instances(
         .collect()
 }
 
-fn by_path(store: &Store) -> HashMap<&str, &Instancer> {
+/// Where each instance of a mesh sits, with its instancers' link collections. Empty when the mesh
+/// is hidden, unsynced or not among `tags`.
+pub fn placements(
+    instancers: &HashMap<&str, &Instancer>,
+    links: &Links,
+    mesh: &Mesh,
+    tags: &[String],
+) -> Result<Vec<([f64; 16], Mask)>, String> {
+    let (Some(true), Some(instancing), Some(transform)) =
+        (mesh.visible, &mesh.instancing, &mesh.transform)
+    else {
+        return Ok(Vec::new());
+    };
+    let tagged = (mesh.render_tag.as_ref()).is_some_and(|t| tags.contains(t));
+    if !(tagged || tags.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let Some(instancing) = instancing else {
+        return Ok(vec![(*transform, Mask::default())]);
+    };
+    let placed = instances(instancers, links, instancing)?;
+    Ok((placed.iter())
+        .map(|(m, l)| (multiply(transform, m), *l))
+        .collect())
+}
+
+pub fn by_path(store: &Store) -> HashMap<&str, &Instancer> {
     (store.instancers().values())
         .map(|i| (i.path.as_str(), i))
         .collect()

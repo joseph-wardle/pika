@@ -6,6 +6,7 @@ use ash::vk;
 use crate::dome;
 use crate::geometry::Addresses;
 use crate::gpu::{self, Buffer};
+use crate::grid;
 use crate::light::{Light, Tiles};
 use crate::transform::{Camera, invert};
 
@@ -42,6 +43,7 @@ struct Constants {
     depth: vk::DeviceAddress,
     occlusion: vk::DeviceAddress,
     dome: dome::Constants,
+    probes: grid::Constants,
 }
 
 pub struct View {
@@ -121,6 +123,7 @@ impl View {
         depth: vk::DeviceAddress,
         occlusion: vk::DeviceAddress,
         dome: dome::Constants,
+        probes: grid::Constants,
     ) -> Result<(), String> {
         let unproject = invert(&camera.view_projection.map(|r| r.map(f64::from)))
             .ok_or("the camera's view-projection matrix is singular")?;
@@ -170,6 +173,7 @@ impl View {
             depth,
             occlusion,
             dome,
+            probes,
         };
         let bytes = gpu::bytes(std::slice::from_ref(&constants));
         let light_region = vk::BufferCopy {
