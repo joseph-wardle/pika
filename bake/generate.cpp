@@ -55,7 +55,7 @@ std::string vertex(mx::ShaderStage const &stage) {
                        "#include \"pixel.slang\"\n#include \"vertex.slang\"\n\n"
                        "[shader(\"vertex\")]\n"
                        "VertexData vs(uint vertex : SV_VulkanVertexID, uint slot : SV_VulkanInstanceID)\n"
-                       "{\n    Vertex p = pull(vertex, slot);\n    VertexData o;\n"
+                       "{\n    Vertex p = drawn(vertex, slot);\n    VertexData o;\n"
                        "    o.SV_Position = p.position;\n";
     mx::VariableBlock const &block = stage.getInputBlock(mx::HW::VERTEX_DATA);
     std::set<std::string> primvars;

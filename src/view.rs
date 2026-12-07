@@ -4,7 +4,7 @@
 use ash::vk;
 
 use crate::dome;
-use crate::geometry::Addresses;
+use crate::geometry::{self, Addresses};
 use crate::gpu::{self, Buffer};
 use crate::grid;
 use crate::light::{Light, Tiles};
@@ -24,14 +24,7 @@ struct Constants {
     jitter: [f32; 2],
     pattern: u32,
     occlusion_distance: f32,
-    points: vk::DeviceAddress,
-    normals: vk::DeviceAddress,
-    smooth: vk::DeviceAddress,
-    vertices: vk::DeviceAddress,
-    texcoord: vk::DeviceAddress,
-    vertex_texcoord: vk::DeviceAddress,
-    tangents: vk::DeviceAddress,
-    instances: vk::DeviceAddress,
+    geometry: geometry::Constants,
     previous_instances: vk::DeviceAddress,
     previous_points: vk::DeviceAddress,
     owners: vk::DeviceAddress,
@@ -154,14 +147,7 @@ impl View {
             jitter: jitter.map(|v| v as f32),
             pattern,
             occlusion_distance,
-            points: geometry.points,
-            normals: geometry.normals,
-            smooth: geometry.smooth,
-            vertices: geometry.vertices,
-            texcoord: geometry.texcoord,
-            vertex_texcoord: geometry.vertex_texcoord,
-            tangents: geometry.tangents,
-            instances: geometry.instances,
+            geometry: geometry.constants(),
             previous_instances: geometry.previous_instances,
             previous_points: geometry.previous_points,
             owners: geometry.owners,

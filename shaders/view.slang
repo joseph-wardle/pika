@@ -317,6 +317,19 @@ struct Occlusion
     Slice slices[SLICES];
 };
 
+// src/geometry.rs Constants mirrors it.
+struct Geometry
+{
+    float *points;
+    float *normals;
+    float *smooth;
+    uint2 *vertices;
+    float *texcoord;
+    uint *vertex_texcoord;
+    uint *tangents;
+    float4 *instances;
+};
+
 struct View
 {
     // Rows of the column-vector matrix, depth reversed.
@@ -334,14 +347,7 @@ struct View
     uint pattern;
     // Scene units within which surfaces on screen block the dome's light.
     float occlusion_distance;
-    float *points;
-    float *normals;
-    float *smooth;
-    uint2 *vertices;
-    float *texcoord;
-    uint *vertex_texcoord;
-    uint *tangents;
-    float4 *instances;
+    Geometry geometry;
     float4 *previous_instances;
     float *previous_points;
     uint *owners;

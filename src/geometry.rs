@@ -207,6 +207,20 @@ pub struct Geometry {
     tangent: Tangent,
 }
 
+/// Must match `Geometry` in `shaders/view.slang`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Constants {
+    points: vk::DeviceAddress,
+    normals: vk::DeviceAddress,
+    smooth: vk::DeviceAddress,
+    vertices: vk::DeviceAddress,
+    texcoord: vk::DeviceAddress,
+    vertex_texcoord: vk::DeviceAddress,
+    tangents: vk::DeviceAddress,
+    instances: vk::DeviceAddress,
+}
+
 pub struct Addresses {
     pub points: vk::DeviceAddress,
     pub previous_points: vk::DeviceAddress,
@@ -227,6 +241,21 @@ pub struct Addresses {
     pub record_words: vk::DeviceAddress,
     pub count: u32,
     pub instance_count: u32,
+}
+
+impl Addresses {
+    pub fn constants(&self) -> Constants {
+        Constants {
+            points: self.points,
+            normals: self.normals,
+            smooth: self.smooth,
+            vertices: self.vertices,
+            texcoord: self.texcoord,
+            vertex_texcoord: self.vertex_texcoord,
+            tangents: self.tangents,
+            instances: self.instances,
+        }
+    }
 }
 
 pub struct Update {

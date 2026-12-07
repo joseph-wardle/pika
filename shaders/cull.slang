@@ -43,7 +43,7 @@ void cs(uint3 thread : SV_DispatchThreadID)
         uint instance = push.first + i;
         uint r = view->owners[instance];
         float *box = view->boxes + 6 * r;
-        if (!seen(view->instances + 7 * instance, float3(box[0], box[1], box[2]),
+        if (!seen(view->geometry.instances + 7 * instance, float3(box[0], box[1], box[2]),
                   float3(box[3], box[4], box[5])))
             continue;
         uint slot = view->records[5 * r + 1].increment();
