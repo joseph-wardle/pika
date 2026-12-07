@@ -275,7 +275,6 @@ impl Renderer {
                 dome,
                 sky,
                 occlusion,
-                surfel,
                 lists,
                 probe,
             ],
@@ -291,7 +290,6 @@ impl Renderer {
             "dome",
             "sky",
             "occlusion",
-            "surfel",
             "lists",
             "probe",
         ])?;
@@ -311,7 +309,7 @@ impl Renderer {
             film: Film::new(&device, &film.spirv)?,
             occlusion: Occlusion::new(&device, &occlusion.spirv)?,
             probes: Probes::new(&device, &probe.spirv)?,
-            surfels: Surfels::new(&device, &surfel.spirv, &lists.spirv)?,
+            surfels: Surfels::new(&device, &lists.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
             grid: None,
             grid_tags: Vec::new(),
@@ -408,13 +406,6 @@ impl Renderer {
         )?;
         laps.lap("geometry");
         let addresses = self.geometry.addresses();
-        (self.surfels).capture(&self.device, cb, &self.geometry, addresses.as_ref())?;
-        self.commands.mark("surfels")?;
-        laps.lap("surfels");
-        let budget = if paused { grid::PAUSED } else { grid::MOVING };
-        (self.probes).bake(&self.device, cb, &mut self.surfels, budget)?;
-        self.commands.mark("probes")?;
-        laps.lap("probes");
         let footprints = (self.geometry).footprints(&camera.view_projection, [w, h]);
         laps.lap("need");
         let shading = (self.shade).update(
@@ -427,6 +418,14 @@ impl Renderer {
         )?;
         self.commands.mark("texture")?;
         laps.lap("textures");
+        let (geometry, shade) = (&self.geometry, &self.shade);
+        (self.surfels).capture(&self.device, cb, geometry, addresses.as_ref(), shade)?;
+        self.commands.mark("surfels")?;
+        laps.lap("surfels");
+        let budget = if paused { grid::PAUSED } else { grid::MOVING };
+        (self.probes).bake(&self.device, cb, &mut self.surfels, budget)?;
+        self.commands.mark("probes")?;
+        laps.lap("probes");
         // Asked again, because the update above may have finished a texture swap. A swap draws the
         // old image until the new one is complete, but finishing must start the sum again.
         let sample = (self.film).begin(unchanged && self.shade.settled());

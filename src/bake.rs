@@ -284,7 +284,7 @@ fn generated(dir: &Path) -> Result<Manifest, String> {
     let path = dir.join("manifest");
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    for name in ["pixel.slang", "surface.slang"] {
+    for name in ["pixel.slang", "surface.slang", "capture.slang"] {
         if !dir.join(name).is_file() {
             return Err(format!("{} has no {name}", dir.display()));
         }

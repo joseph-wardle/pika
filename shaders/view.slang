@@ -2,22 +2,7 @@
 
 #pragma once
 
-static const uint SMOOTH = 0xffffffff;
-static const uint NONE = 0xffffffff;
-
-// A2B10G10R10_SNORM, handedness in the top two bits.
-uint pack_tangent(float4 t)
-{
-    uint3 xyz = uint3(int3(round(clamp(t.xyz, -1, 1) * 511))) & 0x3ff;
-    uint w = t.w < 0 ? 3 : 1;
-    return xyz.x | xyz.y << 10 | xyz.z << 20 | w << 30;
-}
-
-float4 unpack_tangent(uint packed)
-{
-    int3 xyz = (int3(packed) << int3(22, 12, 2)) >> 22;
-    return float4(float3(xyz) / 511, float(int(packed) >> 30));
-}
+#include "geometry.slang"
 
 static const uint DISTANT = 0;
 static const uint SPHERE = 1;
@@ -315,19 +300,6 @@ struct Occlusion
 {
     float3 view;
     Slice slices[SLICES];
-};
-
-// src/geometry.rs Constants mirrors it.
-struct Geometry
-{
-    float *points;
-    float *normals;
-    float *smooth;
-    uint2 *vertices;
-    float *texcoord;
-    uint *vertex_texcoord;
-    uint *tangents;
-    float4 *instances;
 };
 
 struct View

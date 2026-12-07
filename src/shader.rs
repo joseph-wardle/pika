@@ -121,28 +121,59 @@ fn builtin(dir: &Path, name: &str) -> Result<(Vec<u32>, bool), String> {
 pub struct Compiled {
     pub shader: Shader,
     pub reflection: String,
-    /// slangc ran, rather than the cache answering.
+    /// The capture's entries, which bind what `shader`'s do.
+    pub capture: Shader,
+    pub capture_reflection: String,
+    /// slangc ran for either, rather than the cache answering.
     pub fresh: bool,
 }
 
-/// Compiles `<dir>/surface.slang`, keyed on every input its SPIR-V depends on.
+/// Compiles `<dir>/surface.slang` and `<dir>/capture.slang`, each keyed on every input its SPIR-V
+/// depends on, so an edit to one's frame leaves the other cached.
 pub fn surface(dir: &Path) -> Result<Compiled, String> {
-    let read = |name: &str| {
-        std::fs::read(dir.join(name))
-            .map_err(|e| format!("cannot read {}/{name}: {e}", dir.display()))
-    };
     let version = version()?;
-    let sources = [
-        read("surface.slang")?,
-        read("pixel.slang")?,
-        fixed("frame.slang")?,
-        fixed("vertex.slang")?,
-        fixed("view.slang")?,
+    let drawn = [
+        "frame.slang",
+        "vertex.slang",
+        "view.slang",
+        "geometry.slang",
     ];
+    let (shader, reflection, fresh) = module(dir, "surface", &drawn, version)?;
+    let furnace = [
+        "furnace.slang",
+        "square.slang",
+        "view.slang",
+        "geometry.slang",
+    ];
+    let (capture, capture_reflection, capture_fresh) = module(dir, "capture", &furnace, version)?;
+    Ok(Compiled {
+        shader,
+        reflection,
+        capture,
+        capture_reflection,
+        fresh: fresh || capture_fresh,
+    })
+}
+
+/// `<dir>/<name>.slang` with `pixel.slang` and the fixed shaders it includes.
+fn module(
+    dir: &Path,
+    name: &str,
+    includes: &[&str],
+    version: &str,
+) -> Result<(Shader, String, bool), String> {
+    let read = |file: &str| {
+        std::fs::read(dir.join(file))
+            .map_err(|e| format!("cannot read {}/{file}: {e}", dir.display()))
+    };
+    let mut sources = vec![read(&format!("{name}.slang"))?, read("pixel.slang")?];
+    for include in includes {
+        sources.push(fixed(include)?);
+    }
     let flags = [FLAGS.join(" "), SURFACE_FLAGS.join(" ")].concat();
     let mut parts: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
     parts.extend([flags.as_bytes(), version.as_bytes()]);
-    let key = format!("{:016x}", cache::fnv1a(&parts));
+    let key = format!("{name}.{:016x}", cache::fnv1a(&parts));
     let spv = dir.join(format!("{key}.spv"));
     let json = dir.join(format!("{key}.json"));
     let cached = compiled(&spv, &json);
@@ -154,18 +185,15 @@ pub fn surface(dir: &Path) -> Result<Compiled, String> {
             if spv.exists() {
                 cache::discard(&spv, &why)?;
             }
-            compile_surface(dir, &key, &spv, &json)?;
+            compile_surface(dir, name, &key, &spv, &json)?;
             compiled(&spv, &json)?
         }
     };
-    Ok(Compiled {
-        shader: Shader {
-            slangc_version: version.to_owned(),
-            spirv,
-        },
-        reflection,
-        fresh,
-    })
+    let shader = Shader {
+        slangc_version: version.to_owned(),
+        spirv,
+    };
+    Ok((shader, reflection, fresh))
 }
 
 fn compiled(spv: &Path, json: &Path) -> Result<(Vec<u32>, String), String> {
@@ -176,8 +204,14 @@ fn compiled(spv: &Path, json: &Path) -> Result<(Vec<u32>, String), String> {
     Ok((words(&spirv, &spv.display().to_string())?, reflection))
 }
 
-fn compile_surface(dir: &Path, key: &str, spv: &Path, json: &Path) -> Result<(), String> {
-    let path = dir.join("surface.slang");
+fn compile_surface(
+    dir: &Path,
+    name: &str,
+    key: &str,
+    spv: &Path,
+    json: &Path,
+) -> Result<(), String> {
+    let path = dir.join(format!("{name}.slang"));
     // Renamed into place with the SPIR-V last, so others see a whole pair or nothing.
     let unique = cache::unique();
     let tmp = |name: &str| dir.join(format!("{key}.{unique}.{name}"));

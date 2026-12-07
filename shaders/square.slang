@@ -4,7 +4,11 @@
 struct Surfel
 {
     float3 position;
+    // World space, as authored, not facing any view. Zero for a degenerate normal.
     float3 normal;
+    // Red and green, then blue and 0, at half precision.
+    uint2 albedo;
+    uint2 emission;
 };
 
 // src/surfel.rs mirrors it.

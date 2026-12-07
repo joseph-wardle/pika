@@ -1,6 +1,6 @@
-//! The material pass, drawn after the prepass. It owns each surface's pipelines and each
-//! material's block, textures and descriptor set. A material is drawn as clay until its build
-//! is ready.
+//! The material pass, drawn after the prepass, and the bake's capture of the static scene. It owns
+//! each surface's pipelines and each material's block, textures and descriptor set. A material is
+//! drawn as clay until its build is ready.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +15,7 @@ use crate::gpu::{self, Buffer};
 use crate::material::{self, Document, Network, Source};
 use crate::need::Footprint;
 use crate::raster::{COLOR_FORMATS, DEPTH_AOV, MOTION, NORMAL_AOV};
+use crate::shader;
 use crate::stats;
 use crate::store::{Moved, Store};
 use crate::target;
@@ -64,6 +65,8 @@ pub struct Surface {
     pipeline_layout: vk::PipelineLayout,
     /// One pipeline per `COLOR_FORMATS` entry.
     pipelines: Vec<vk::Pipeline>,
+    /// Appends surfels, with no attachments.
+    capture: vk::Pipeline,
 }
 
 struct Material {
@@ -318,8 +321,11 @@ impl Shade {
                 let compiled = output.compiled;
                 update.compiled += usize::from(compiled.fresh);
                 let layout = uniforms::layout(&compiled.reflection)?;
-                let spirv = &compiled.shader.spirv;
-                entry.insert(Surface::new(device, spirv, output.manifest, layout)?)
+                // Both bind one descriptor set.
+                if uniforms::layout(&compiled.capture_reflection)? != layout {
+                    return Err("its capture binds other resources than its surface".into());
+                }
+                entry.insert(Surface::new(device, &compiled, output.manifest, layout)?)
             }
         };
         update.baked += output.textures.iter().filter(|b| b.fresh).count();
@@ -355,7 +361,27 @@ impl Shade {
     ) {
         let index = COLOR_FORMATS.iter().position(|&f| f == color);
         let index = index.expect("the renderer chooses a color format");
-        let push = view.constants().to_ne_bytes();
+        self.bind(cb, area, geometry.indices);
+        let (records, push) = (view.records(), view.constants());
+        self.record(cb, groups, records, push, |s| s.pipelines[index]);
+    }
+
+    /// Records the capture's draws inside its rendering, at `records` with `groups` indexing them,
+    /// each through its surface's furnace.
+    pub fn capture(
+        &self,
+        cb: vk::CommandBuffer,
+        area: vk::Rect2D,
+        indices: vk::Buffer,
+        groups: &[Group],
+        records: vk::Buffer,
+        capture: vk::DeviceAddress,
+    ) {
+        self.bind(cb, area, indices);
+        self.record(cb, groups, records, capture, |s| s.capture);
+    }
+
+    fn bind(&self, cb: vk::CommandBuffer, area: vk::Rect2D, indices: vk::Buffer) {
         let viewport = vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -364,30 +390,49 @@ impl Shade {
             min_depth: 0.0,
             max_depth: 1.0,
         };
-        let stride = size_of::<vk::DrawIndexedIndirectCommand>() as u32;
         let d = &self.device;
-        // SAFETY: recording inside rendering with the pipelines' formats. The handles came from this
-        // device, and the view's constants point at buffers as large as the draws read.
+        // SAFETY: recording inside a rendering, with handles from this device.
         unsafe {
             d.cmd_set_viewport(cb, 0, &[viewport]);
             d.cmd_set_scissor(cb, 0, &[area]);
-            d.cmd_bind_index_buffer(cb, geometry.indices, 0, vk::IndexType::UINT32);
+            d.cmd_bind_index_buffer(cb, indices, 0, vk::IndexType::UINT32);
+        }
+    }
+
+    /// Each group's draws, with `push` the address its pipeline reads.
+    fn record(
+        &self,
+        cb: vk::CommandBuffer,
+        groups: &[Group],
+        records: vk::Buffer,
+        push: vk::DeviceAddress,
+        pipeline: impl Fn(&Surface) -> vk::Pipeline,
+    ) {
+        let stride = size_of::<vk::DrawIndexedIndirectCommand>() as u32;
+        let d = &self.device;
+        // SAFETY: recording inside a rendering with the pipelines' formats, with handles from this
+        // device. `push` points at buffers as large as the draws read, which a reserve bounds.
+        unsafe {
             for group in groups {
-                let drawn = match group.material.and_then(|id| self.looks.get(&id)) {
-                    Some(Look::Built(drawn)) => drawn,
-                    Some(Look::Failed) => &self.pink,
-                    None => &self.clay,
-                };
+                let drawn = self.drawn(group);
                 let surface = &self.surfaces[&drawn.hash];
                 let point = vk::PipelineBindPoint::GRAPHICS;
                 let layout = surface.pipeline_layout;
-                d.cmd_bind_pipeline(cb, point, surface.pipelines[index]);
+                d.cmd_bind_pipeline(cb, point, pipeline(surface));
                 let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
-                d.cmd_push_constants(cb, layout, stages, 0, &push);
+                d.cmd_push_constants(cb, layout, stages, 0, &push.to_ne_bytes());
                 d.cmd_bind_descriptor_sets(cb, point, layout, 0, &[drawn.set], &[]);
                 let offset = u64::from(group.first * stride);
-                d.cmd_draw_indexed_indirect(cb, view.records(), offset, group.count, stride);
+                d.cmd_draw_indexed_indirect(cb, records, offset, group.count, stride);
             }
+        }
+    }
+
+    fn drawn(&self, group: &Group) -> &Material {
+        match group.material.and_then(|id| self.looks.get(&id)) {
+            Some(Look::Built(drawn)) => drawn,
+            Some(Look::Failed) => &self.pink,
+            None => &self.clay,
         }
     }
 
@@ -404,7 +449,7 @@ impl Shade {
 impl Surface {
     fn new(
         device: &gpu::Device,
-        spirv: &[u32],
+        compiled: &shader::Compiled,
         manifest: Manifest,
         layout: Layout,
     ) -> Result<Self, String> {
@@ -447,6 +492,7 @@ impl Surface {
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipelines: Vec::new(),
+            capture: vk::Pipeline::null(),
         };
         let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY (this and every call below): the device is alive, each info outlives its call, and
@@ -462,7 +508,7 @@ impl Surface {
             .push_constant_ranges(&push);
         s.pipeline_layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
             .map_err(|e| format!("vkCreatePipelineLayout failed: {e}"))?;
-        let module_info = vk::ShaderModuleCreateInfo::default().code(spirv);
+        let module_info = vk::ShaderModuleCreateInfo::default().code(&compiled.shader.spirv);
         let module = unsafe { d.create_shader_module(&module_info, None) }
             .map_err(|e| format!("vkCreateShaderModule failed: {e}"))?;
         // It shades what the prepass left, inside the prepass's rendering, so it declares the same
@@ -473,7 +519,7 @@ impl Surface {
             .depth_compare_op(vk::CompareOp::EQUAL);
         let built: Vec<_> = (COLOR_FORMATS.iter())
             .map(|&color| {
-                let entries = [c"vs", c"fragmentMain"];
+                let entries = [c"vs", c"fs"];
                 let layout = s.pipeline_layout;
                 let colors = [
                     (color, vk::ColorComponentFlags::RGBA),
@@ -496,6 +542,16 @@ impl Surface {
         unsafe { d.destroy_shader_module(module, None) };
         s.pipelines = built.iter().filter_map(|p| p.clone().ok()).collect();
         built.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let module_info = vk::ShaderModuleCreateInfo::default().code(&compiled.capture.spirv);
+        let module = unsafe { d.create_shader_module(&module_info, None) }
+            .map_err(|e| format!("vkCreateShaderModule failed: {e}"))?;
+        let entries = [c"vs", c"fs"];
+        let none = vk::PipelineDepthStencilStateCreateInfo::default();
+        let layout = s.pipeline_layout;
+        let built = gpu::graphics(d, layout, module, entries, &[], vk::Format::UNDEFINED, none);
+        // SAFETY: the pipeline is built, so nothing uses the shader module any more.
+        unsafe { d.destroy_shader_module(module, None) };
+        s.capture = built?;
         Ok(s)
     }
 }
@@ -505,7 +561,7 @@ impl Drop for Surface {
         // SAFETY: every handle was created on this device or is null, and the owner's target waited
         // for the device to go idle before this drops, by field order.
         unsafe {
-            for &p in &self.pipelines {
+            for &p in self.pipelines.iter().chain([&self.capture]) {
                 self.device.destroy_pipeline(p, None);
             }
             self.device
