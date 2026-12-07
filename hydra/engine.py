@@ -2,7 +2,7 @@
 
     python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
         <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda> <sealed.usda> \
-        <holed.usda>
+        <holed.usda> <glowing.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -38,6 +38,12 @@ MOVED = LAYER * 0.4
 MOVING = 0.01
 # The sealed box's mean inside, in 8-bit levels.
 SEALED = 1
+# The glowing box's walls' emission and diffuse colour.
+GLOW = 1
+ALBEDO = 0.8
+# Of the glowing box's bounced light: the lists let a few rays out at its edges, and the probes
+# gather over the second pass while the surfels still converge.
+BOUNCED = 0.1
 # src/grid.rs STEPS, a bake's steps.
 STEPS = 128
 # src/grid.rs PAUSED and MOVING, a bake's GPU budget a frame, in ms.
@@ -368,6 +374,25 @@ def baked(path, fbo):
         return f.read()
 
 
+def glows(glowing, fbo):
+    """The probes inside a closed box whose walls glow gather their light bounced to E/(1 − ρ),
+    where one bounce gives E(1 + ρ)."""
+    rows = baked(glowing, fbo).decode().split("bake ")[-1].strip().split("\n")[1:]
+    probes = [[float(v) for v in r.split()] for r in rows]
+    inside = [p for p in probes if p[3] and all(0 < x < 1 for x in p[:3])]
+    if not inside:
+        sys.exit("engine: the glowing box baked no valid probes inside it")
+    # Grey, so red's mean stands for all three.
+    bounced = sum(p[8] for p in inside) / len(inside)
+    expected, once = GLOW / (1 - ALBEDO), GLOW * (1 + ALBEDO)
+    if abs(bounced / expected - 1) > BOUNCED:
+        sys.exit(f"engine: the glowing box's probes gather {bounced:.3f}, not {expected:.3f}")
+    if abs(once / expected - 1) <= BOUNCED:
+        sys.exit(f"engine: the control failed: one bounce, {once:.3f}, reads as {expected:.3f}")
+    print(f"engine: the glowing box's {len(inside)} probes gather {bounced:.3f}, {expected:.3f} "
+          f"expected and {once:.3f} after one bounce")
+
+
 def repeats(partitions, fbo):
     """Two sessions bake the same probes to the bit, though the surfels' order in a list is not."""
     first, second = baked(partitions, fbo), baked(partitions, fbo)
@@ -437,7 +462,8 @@ def slices(partitions, fbo):
           "then drew nothing")
 
 
-def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed):
+def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed,
+         glowing):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -528,11 +554,12 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     captures(floor, floors, fbo)
     sees(box, lidless, partitions, fbo)
     dark(sealed, holed, fbo)
+    glows(glowing, fbo)
     repeats(partitions, fbo)
     slices(partitions, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 13:
+    if len(sys.argv) != 14:
         sys.exit(__doc__)
     main(*sys.argv[1:])
