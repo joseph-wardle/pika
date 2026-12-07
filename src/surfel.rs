@@ -2,13 +2,14 @@
 //! session, as the shadow pool is, so textures never see the bake come and go. Lists along a
 //! direction link each to its neighbours along it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ash::vk;
 
 use crate::geometry::{self, Addresses, Geometry};
 use crate::gpu::{self, Buffer};
 use crate::grid::Grid;
+use crate::need::Footprint;
 use crate::shade::Shade;
 
 /// Must match `Surfel` in `shaders/square.slang`.
@@ -110,8 +111,9 @@ impl Surfels {
     }
 
     /// Records a capture if one is due, after the geometry and materials update and outside a
-    /// render pass. It waits for the materials' builds, which would otherwise capture clay. No GPU
-    /// work may be pending.
+    /// render pass. It waits for the materials' builds and for their textures to land at its
+    /// `footprints`, so what it captures doesn't depend on what the camera saw. No GPU work may be
+    /// pending.
     pub fn capture(
         &mut self,
         device: &gpu::Device,
@@ -164,13 +166,7 @@ impl Surfels {
             );
         let d = &self.device;
         for axis in 0..3 {
-            // Across the image, then up it, as `turned` in the shader orders them.
-            let side = |k: usize| {
-                let a = (axis + 1 + k) % 3;
-                let length = high[a] - low[a];
-                ((length / self.spacing).ceil() as u32).clamp(1, SIDE)
-            };
-            let extent = [side(0), side(1)];
+            let extent = extent(axis, low, high, self.spacing);
             let capture = Capture {
                 geometry: g.constants(),
                 low,
@@ -212,6 +208,17 @@ impl Surfels {
         }
         self.state = State::Counting;
         Ok(())
+    }
+
+    /// While a capture is due, its need of each material's textures. Each axis sees a surface at a
+    /// pixel a spacing, so one axis stands for all three. Moving meshes in the box add theirs too.
+    pub fn footprints(&self, geometry: &Geometry) -> BTreeMap<u64, Footprint> {
+        let (State::Due, Some(grid)) = (&self.state, self.grid) else {
+            return BTreeMap::new();
+        };
+        let [low, high] = reach(grid);
+        let extent = extent(2, low, high, self.spacing);
+        geometry.footprints(&along_z(low, high, extent, self.spacing), extent)
     }
 
     /// Reads a capture's count after the frame's wait. One past the reserve is captured again
@@ -268,6 +275,30 @@ impl Surfels {
         }
         memory
     }
+}
+
+/// The capture's pixels looking along `axis`: across the image, then up it, as `turned` in
+/// `shaders/furnace.slang` orders them.
+fn extent(axis: usize, low: [f32; 3], high: [f32; 3], spacing: f32) -> [u32; 2] {
+    let side = |k: usize| {
+        let a = (axis + 1 + k) % 3;
+        ((high[a] - low[a]) / spacing)
+            .ceil()
+            .clamp(1.0, SIDE as f32) as u32
+    };
+    [side(0), side(1)]
+}
+
+/// The capture's view down z as a view-projection, as `captured` in `shaders/furnace.slang` projects.
+fn along_z(low: [f32; 3], high: [f32; 3], extent: [u32; 2], spacing: f32) -> [[f32; 4]; 4] {
+    let [x, y] = extent.map(|n| n as f32 * spacing);
+    let z = high[2] - low[2];
+    [
+        [2.0 / x, 0.0, 0.0, -2.0 * low[0] / x - 1.0],
+        [0.0, 2.0 / y, 0.0, -2.0 * low[1] / y - 1.0],
+        [0.0, 0.0, 1.0 / z, -low[2] / z],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 }
 
 /// The capture's box, a cell past `grid`, since a surface on the grid's face would clip, and
@@ -531,4 +562,34 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 fn normalize(a: [f32; 3]) -> [f32; 3] {
     let length = dot(a, a).sqrt();
     a.map(|v| v / length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::need;
+
+    const LOW: [f32; 3] = [-2.0, 1.0, 3.0];
+    const HIGH: [f32; 3] = [8.0, 6.0, 7.0];
+    const SPACING: f32 = 0.5;
+    const EXTENT: [u32; 2] = [20, 10];
+
+    fn scaled(s: f32) -> [[f32; 4]; 3] {
+        [[s, 0.0, 0.0, 0.0], [0.0, s, 0.0, 0.0], [0.0, 0.0, s, 0.0]]
+    }
+
+    #[test]
+    fn the_capture_needs_a_texel_a_spacing_inside_its_box_and_nothing_past_it() {
+        let projection = along_z(LOW, HIGH, EXTENT, SPACING);
+        let inside = [0.0, 2.0, 4.0, 1.0, 3.0, 5.0];
+        let need = |world: [[f32; 4]; 3], bounds: [f32; 6]| {
+            need::uv_per_pixel(&projection, EXTENT, &world, &bounds, 3.0)
+        };
+        let at = need(scaled(1.0), inside).unwrap();
+        assert!((at - 3.0 * SPACING).abs() < 1e-5, "{at}");
+        let twice = need(scaled(2.0), [0.0, 1.0, 2.0, 0.5, 1.5, 2.5]).unwrap();
+        assert!((twice - 3.0 / 2.0 * SPACING).abs() < 1e-5, "{twice}");
+        // The control: past the box's far side.
+        assert_eq!(need(scaled(1.0), [0.0, 2.0, 8.0, 1.0, 3.0, 9.0]), None);
+    }
 }

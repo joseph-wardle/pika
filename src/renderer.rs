@@ -16,6 +16,7 @@ use crate::geometry::Geometry;
 use crate::gpu;
 use crate::grid::{self, Grid, Probes};
 use crate::light::{self, Tiles};
+use crate::need::Footprint;
 use crate::occlusion::Occlusion;
 use crate::raster::{self, Raster};
 use crate::shade::Shade;
@@ -406,7 +407,12 @@ impl Renderer {
         )?;
         laps.lap("geometry");
         let addresses = self.geometry.addresses();
-        let footprints = (self.geometry).footprints(&camera.view_projection, [w, h]);
+        let mut footprints = (self.geometry).footprints(&camera.view_projection, [w, h]);
+        for (material, footprint) in self.surfels.footprints(&self.geometry) {
+            (footprints.entry(material))
+                .or_insert(Footprint::NONE)
+                .add(footprint);
+        }
         laps.lap("need");
         let shading = (self.shade).update(
             &self.device,
