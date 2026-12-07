@@ -40,6 +40,11 @@ MOVING = 0.01
 SEALED = 1
 # src/grid.rs STEPS, a bake's steps.
 STEPS = 128
+# src/grid.rs PAUSED and MOVING, a bake's GPU budget a frame, in ms.
+PAUSED_MS = 30
+MOVING_MS = 4
+# A slice's GPU time past its budget, since it is sized by the step timed a frame before.
+OVER = 1.5
 # Calls a converged still is rendered again, which must draw nothing.
 STILL = 8
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
@@ -379,15 +384,17 @@ def repeats(partitions, fbo):
 
 
 def bake_steps(path, fbo, edit=None):
-    """Each frame's bake steps in a fresh session until it converges, with `edit(stage, params)`
-    made after the first frame that bakes, and the session."""
+    """Each baking frame's steps and their GPU ms in a fresh session until it converges, with
+    `edit(stage, params)` made after the first, and the session."""
     engine, stage, params = scene(path)
     steps = []
     deadline = time.monotonic() + PATIENCE
     while True:
         frame(engine, stage, params, fbo)
-        steps.append(int(engine.GetRenderStats()["probe_steps"]))
-        if edit and steps[-1]:
+        stats = engine.GetRenderStats()
+        if stats["probe_steps"]:
+            steps.append((int(stats["probe_steps"]), stats["gpu_probes_ms"]))
+        if edit and steps:
             edit(stage, params)
             edit = None
         if engine.IsConverged():
@@ -406,12 +413,16 @@ def guides(stage, params):
 
 
 def slices(partitions, fbo):
-    """A still view's bake runs once, one untimed step then the rest in the budget, and then draws
-    nothing. A static mesh moved or the render tags changed mid-bake starts it again. The scene is
-    too small for the budget to split the rest."""
+    """A still view's bake runs once, one untimed step then the rest in slices of the still budget,
+    not the moving one, and then draws nothing. A static mesh moved or the render tags changed
+    mid-bake starts it again."""
     steps, (engine, stage, params) = bake_steps(partitions, fbo)
-    if [s for s in steps if s] != [1, STEPS - 1]:
-        sys.exit(f"engine: a still bake took {steps} steps a frame, not 1 then {STEPS - 1}")
+    counts, spent = [s for s, _ in steps], max(ms for _, ms in steps[1:])
+    if counts[0] != 1 or sum(counts) != STEPS or spent > OVER * PAUSED_MS:
+        sys.exit(f"engine: a still bake took {steps} steps and GPU ms a frame, not 1 step then "
+                 f"{STEPS - 1} within {OVER * PAUSED_MS} ms a frame")
+    if spent <= OVER * MOVING_MS:
+        sys.exit(f"engine: the control failed: the still bake's slices {steps} fit the moving budget")
     drawn = engine.GetRenderStats()["frames"]
     for _ in range(STILL):
         frame(engine, stage, params, fbo)
@@ -419,9 +430,11 @@ def slices(partitions, fbo):
         sys.exit("engine: a converged still bake drew again")
     for name, edit in (("a static mesh moved", nudged), ("guides shown", guides)):
         restarted, _ = bake_steps(partitions, fbo, edit)
-        if sum(restarted) <= STEPS:
-            sys.exit(f"engine: the control failed: with {name} mid-bake, it took {sum(restarted)} steps")
-    print(f"engine: a still bake took 1 step then {STEPS - 1}, then drew nothing")
+        total = sum(s for s, _ in restarted)
+        if total <= STEPS:
+            sys.exit(f"engine: the control failed: with {name} mid-bake, it took {total} steps")
+    print(f"engine: a still bake took 1 step then {counts[1:]}, at most {spent:.1f} GPU ms a frame, "
+          "then drew nothing")
 
 
 def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed):
