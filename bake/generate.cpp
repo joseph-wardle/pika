@@ -110,17 +110,16 @@ std::string surface(std::string const &fields) {
 std::string capture(std::string const &fields) {
     return "// Written by bake/generate.cpp: the surface as the bake's capture sees it, in a furnace.\n\n"
            "#include \"furnace.slang\"\n#include \"pixel.slang\"\n\n"
-           "struct Captured\n{\n    VertexData data;\n    float3 position : SURFEL_POSITION;\n"
-           "    float3 normal : SURFEL_NORMAL;\n};\n\n"
+           "struct Captured\n{\n    VertexData data;\n    float3 position : SURFEL_POSITION;\n};\n\n"
            "[shader(\"vertex\")]\n"
            "Captured vs(uint vertex : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)\n"
            "{\n    Vertex p = captured(vertex, instance);\n    VertexData o;\n" +
            fields +
-           "    return Captured(o, p.world, p.normal);\n}\n\n"
+           "    return Captured(o, p.world);\n}\n\n"
            "[shader(\"fragment\")]\n"
            "void fs(Captured c)\n{\n    sky = 1;\n    float3 lit = fragmentMain(c.data).rgb;\n"
            "    sky = 0;\n    float3 emission = fragmentMain(c.data).rgb;\n"
-           "    append(c.position, c.normal, lit - emission, emission);\n}\n";
+           "    append(c.position, lit - emission, emission);\n}\n";
 }
 
 class Surface : public mx::HwSurfaceNode {

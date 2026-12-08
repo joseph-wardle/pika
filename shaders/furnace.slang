@@ -103,8 +103,10 @@ Vertex captured(uint vertex, uint instance)
 }
 
 // Counted past the reserve, so the host can coarsen the spacing to fit.
-void append(float3 position, float3 normal, float3 albedo, float3 emission)
+void append(float3 position, float3 albedo, float3 emission)
 {
+    // The face's, not the shading normal, which a smoothed flat wall tilts off its plane.
+    float3 normal = cross(ddx(position), ddy(position));
     uint i = capture->count->increment();
     if (i >= capture->reserve)
         return;
