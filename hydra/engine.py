@@ -36,8 +36,9 @@ OPENING = 0.05
 LAYER = 38 * 38
 MOVED = LAYER * 0.4
 MOVING = 0.01
-# The sealed box's mean inside, in 8-bit levels.
-SEALED = 1
+# The sealed box's mean inside, in 8-bit levels. The probes' blend reaches a cell past its walls,
+# for the dome and the bounce alike, and no screen-space occlusion inside hides it.
+SEALED = 2.5
 # The glowing box's walls' emission and diffuse colour.
 GLOW = 1
 ALBEDO = 0.8
@@ -56,6 +57,8 @@ STILL = 8
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
 # 8-bit levels.
 ROUGHNESS = 0.45
+# The trough's occlusion distance, in scene units.
+REACH = 1.5
 
 
 def gl_context():
@@ -220,6 +223,8 @@ def roughness(image, final):
 def settles(path, fbo):
     """Occlusion's noise averages out as a still accumulates."""
     engine, stage, params = scene(path)
+    # A reach the trough's walls fill, past the probe cell the default would take.
+    engine.SetRendererSetting("pika:occlusionDistance", REACH)
     images = {s: image for image, s in accumulate(engine, stage, params, fbo)}
     final = images[SAMPLES - 1]
     first, last = roughness(images[0], final), roughness(final, final)
@@ -353,7 +358,7 @@ def mean_level(path, fbo):
 def dark(sealed, holed, fbo):
     """A box a few cells across, sealed under a bright dome, is dark inside, and lit through a
     hole in the wall behind the camera. The probes' blend still reaches a cell past the walls
-    there, so dark is under a level of 255 on average, not black."""
+    there, so dark is a few levels of 255 on average, not black."""
     lit = mean_level(holed, fbo)
     if lit < 2 * SEALED:
         sys.exit(f"engine: the control failed: the holed box is {lit:.2f} of 255 inside")

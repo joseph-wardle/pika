@@ -99,7 +99,7 @@ CONTROLS = ["focal length +0.5 %", "half a pixel right", "aperture cropped", "un
             "metal read as matte", "the sky behind shown as the other host shows it", "the sky behind a level coarser",
             "the sun lifted from the sky behind", "occlusion of twice the reach",
             "directions below the face occluded", "the depth layer as a height field",
-            "reflections occluded as diffuse light", "the probes unseen",
+            "reflections occluded as diffuse light", "the probes unseen", "bounce unseen",
             "frame 1's reference"]
 CAGE_DRAWN = ("cage drawn on subdivided meshes", "authored normals on subdivided meshes")
 ACESCG_TO_REC709 = np.array([[1.705051, -0.621792, -0.083259],
@@ -126,9 +126,9 @@ HUSK = Host(("default", "render"), True, True, 57225, True, True)
 USDRECORD_CAMERA_LIGHT = 15000
 CAMERA_LIGHT_ANGLE = 0.53
 CAMERA_LIT = {"headlit"}
-# Controls a scene can't catch. Past crease's reach the probes see the same blockers, so twice the
-# reach changes it too little to catch, and post holds the reach's check. Mapped's floor hides the
-# sky below it from its probes, as occlusion's control does.
+# Controls a scene can't catch. Twice crease's reach changes only its partly occluded pixels, whose
+# band holds either, and post holds the reach's check. Mapped's floor hides the sky below it from
+# its probes, as occlusion's control does.
 SKIPPED = {"crease": {"occlusion of twice the reach"},
            "mapped": {"directions below the face occluded"}}
 # `texels` are less the sun, None for a constant sky. `axes` are world directions, a row each.
@@ -147,8 +147,9 @@ SUMMED = 256
 BACKGROUND = 8192
 # Recorded again with usdview's dome light textures shown, since usdrecord hides them by default.
 SHOWN = {"background"}
-# Pika's default pika:occlusionDistance (hydra/plugin.cpp).
-OCCLUSION_DISTANCE = 1.5
+# Drawn by husk alone: usdrecord passes no render settings, and at the default reach, a probe cell,
+# beyond's block lies within reach but off screen, which no screen-space occlusion sees.
+HUSK_ONLY = {"beyond"}
 # shaders/view.slang's, the roughnesses a reflection fades to matte between.
 REFLECTION_ROUGHEST, REFLECTION_MATTE = 0.6, 0.9
 # How far Pika's mean open share over a band may be from the reference's: half of one of 32
@@ -1238,35 +1239,44 @@ def skylight(sky, n):
 OPEN_GRID = (np.stack(np.meshgrid(np.arange(32), np.arange(32)), -1).reshape(-1, 2) + 0.5) / 32
 # Open shares by what they are cast from, since most controls move no surface.
 OPENS = {}
-Probes = collections.namedtuple("Probes", "origin cell cells points valid l1")
+# `bounce` is red's, green's and blue's L1 a probe.
+Probes = collections.namedtuple("Probes", "origin cell cells points valid l1 bounce")
 
 
-def baked(path):
-    """The last bake in a PIKA_PROBES file, its L1 rounded to half precision as Pika stores it, or
-    None if there was none."""
+def baked(path, frames):
+    """The bake that shaded each of `frames` frames in a PIKA_PROBES file, its L1 visibility and
+    bounce rounded to half precision as Pika stores them, or None before any. A static mesh moved
+    at a frame bakes again, so the kth bake shades the kth frame, the last any after."""
     with open(path) as f:
-        bakes = f.read().split("bake ")[1:]
-    if not bakes:
-        return None
-    head, *rows = bakes[-1].strip().split("\n")
+        bakes = [bake(path, b) for b in f.read().split("bake ")[1:]]
+    if len(bakes) > frames:
+        raise ValueError(f"{path}: {len(bakes)} bakes for {frames} frames")
+    return [bakes[min(k, len(bakes) - 1)] if bakes else None for k in range(frames)]
+
+
+def bake(path, text):
+    head, *rows = text.strip().split("\n")
     head = head.split()
     table = np.array([r.split() for r in rows], float)
     cells = np.array(head[4:], int)
     if len(table) != cells.prod():
         raise ValueError(f"{path}: {len(table)} probes for {cells} cells")
+    half = table[:, 4:].astype(np.float16).astype(float)
     return Probes(np.array(head[:3], float), float(head[3]), cells, table[:, :3], table[:, 3],
-                  table[:, 4:8].astype(np.float16).astype(float))
+                  half[:, :4], half[:, 4:].reshape(-1, 3, 4))
 
 
-def sky_visibility(probes, p, n, plane, control):
-    """frame.slang's: L1 from the 8 probes around each point, half a cell off its face."""
+def probed(probes, p, n, plane, control):
+    """frame.slang's: L1 visibility and bounce from the 8 probes around each point, half a cell off
+    its face."""
+    unseen = np.tile((1.0, 0.0, 0.0, 0.0), (len(p), 1)), np.zeros((len(p), 3, 4))
     if probes is None or control == "the probes unseen":
-        return np.tile((1.0, 0.0, 0.0, 0.0), (len(p), 1))
+        return unseen
     p = p + probes.cell / 2 * plane
     c = (p - probes.origin) / probes.cell - 0.5
     low = np.clip(np.floor(c).astype(int), 0, probes.cells - 2)
     f = np.clip(c - low, 0, 1)
-    total, sum = np.zeros(len(p)), np.zeros((len(p), 4))
+    total, sum, bounce = np.zeros(len(p)), np.zeros((len(p), 4)), np.zeros((len(p), 3, 4))
     for i in range(8):
         o = np.array((i & 1, i >> 1 & 1, i >> 2 & 1))
         q = low + o
@@ -1276,12 +1286,28 @@ def sky_visibility(probes, p, n, plane, control):
         facing = np.where(length > 0, (dot(to, n) / np.maximum(length, 1e-30) + 1) / 2, 1)
         w = np.where(o == 1, f, 1 - f).prod(axis=1) * probes.valid[k] * facing ** 2
         sum += w[:, None] * probes.l1[k]
+        bounce += w[:, None, None] * probes.bounce[k]
         total += w
-    return np.where(total[:, None] > 0, sum / np.maximum(total, 1e-30)[:, None], (1.0, 0.0, 0.0, 0.0))
+    seen = total > 0
+    if control == "bounce unseen":
+        bounce[:] = 0
+    v = np.where(seen[:, None], sum / np.maximum(total, 1e-30)[:, None], unseen[0])
+    return v, np.where(seen[:, None, None], bounce / np.maximum(total, 1e-30)[:, None, None], 0)
+
+
+def lobe(l1, n):
+    """Over the cosine lobe about n, for one L1 a point or one a channel."""
+    n = n[:, None] if l1.ndim == 3 else n
+    return l1[..., 0] + 2 / 3 * (l1[..., 1:] * n).sum(-1)
 
 
 def lobe_visibility(v, n):
-    return np.clip(v[:, 0] + 2 / 3 * dot(v[:, 1:], n), 0, 1)
+    return np.clip(lobe(v, n), 0, 1)
+
+
+def bounced(bounce, n):
+    """Its irradiance over π, per channel."""
+    return np.maximum(lobe(bounce, n), 0)
 
 
 def blockers(p, face, own, polygons, world, reach):
@@ -1775,11 +1801,16 @@ def trace(stage, time, width, height, scale, host, lowered, lit, probes, control
             reflected[shiny] = mirrored(sky, facing[shiny], toward[shiny])
     albedo = np.array([l.albedo for l in looks])[i]
     ambient, clear, gloss = np.zeros((len(p), 3)), np.ones((len(p), 1)), np.ones((len(p), 1))
+    # The probes' bounce at each point, open, then as occluded.
+    whole, bounce = np.zeros((len(p), 3)), np.zeros((len(p), 3))
     rayed = clear, gloss
     stepped = np.zeros(len(p), bool)
-    if sky:
+    if sky or (probes is not None and probes.bounce.any()):
         authored = stage.GetPrimAtPath(SETTINGS).GetAttribute("pika:occlusionDistance")
-        reach = authored.Get() if host.settings and authored else OCCLUSION_DISTANCE
+        reach = authored.Get() if host.settings and authored else -1
+        # Below 0 is a probe cell, none before a bake (hydra/plugin.cpp).
+        if reach < 0:
+            reach = 0 if probes is None else probes.cell
         plane = normalize(front)
         plane[dot(plane, toward) < 0] *= -1
         if control == "the depth layer as a height field":
@@ -1793,26 +1824,35 @@ def trace(stage, time, width, height, scale, host, lowered, lit, probes, control
                                      plane[shiny], polygons[i][shiny], polygons, world, reach)
             # A reflection's open share steps where its rays pass an edge, as a texture does.
             image["textured"] |= bool(((gloss[shiny] > 0) & (gloss[shiny] < 1)).any())
-        # Pika takes the less open of its occlusion and the probes' visibility, which reaches past it.
+        # Pika takes the less open of its occlusion and the probes' visibility, which reaches past it,
+        # and occludes the probes' bounce as the sky.
         rayed = clear, gloss
-        v = sky_visibility(probes, p, facing, plane, control)
+        v, l1 = probed(probes, p, facing, plane, control)
+        whole = bounced(l1, facing)
+        bounce = whole * clear
         lobe = lobe_visibility(v, facing)
         clear = np.minimum(clear, lobe[:, None])
         matte = np.clip((metal - REFLECTION_ROUGHEST) / (REFLECTION_MATTE - REFLECTION_ROUGHEST), 0, 1)
         mean = np.clip(v[:, 0], 0, 1)
         seen = np.where(shiny, mean + (lobe - mean) * matte, 1)
         gloss = np.minimum(gloss, seen[:, None])
-        ambient = skylight(sky, facing)
+        ambient = skylight(sky, facing) if sky else np.zeros((len(p), 3))
+
+        def probe_lit(q):
+            v, l1 = probed(probes, q, facing, plane, control)
+            return albedo * (ambient * lobe_visibility(v, facing)[:, None] + bounced(l1, facing))
+
         # Where the probes' blend bends sharply, as under thin surfaces, Pika's filtered pixel parts
         # from its centre by the bend times half the filter's variance, a pixel either side.
         bend = 0
+        centre = probe_lit(p)
         for k in range(2):
             ahead = np.einsum("nc,ncj->nj", around[:, k], world[i])
-            bend += np.abs(sum(lobe_visibility(sky_visibility(probes, q, facing, plane, control), facing)
-                               for q in (ahead, 2 * p - ahead)) - 2 * lobe)
+            bend += np.abs(probe_lit(ahead) + probe_lit(2 * p - ahead) - 2 * centre)
         spread = (FILTER_SIGMA * FILTER_RADIUS) ** 2 / 2
-        stepped = bend * spread * (albedo * ambient).max(axis=1) > TOLERANCE["color"] / 2
-        shine, low, high = shine + ambient * clear, low + ambient * clear, high + ambient * clear
+        stepped = (bend * spread).max(axis=1) > TOLERANCE["color"] / 2
+        lit = ambient * clear + bounce
+        shine, low, high = shine + lit, low + lit, high + lit
     for bit, (d, e, sin, left) in enumerate(found):
         partly = (left > 0) & (left < 1)
         shadow |= ((left == 0) * 2 + partly) << (2 * bit)
@@ -1843,8 +1883,9 @@ def trace(stage, time, width, height, scale, host, lowered, lit, probes, control
     bounds = image["bounds"]
     bounds[hit] = np.stack([albedo * low + emitted, albedo * high + emitted], 1)
     image["soft"][hit] = (high > low).any(axis=1)
-    dark = albedo * (shine - ambient * clear) + emitted - reflected * gloss
-    image["occlusion"][hit] = np.stack([dark, dark + albedo * ambient + reflected], 1)
+    # The bounce as occluded as the sky, by the rays' share.
+    dark = albedo * (shine - ambient * clear - bounce) + emitted - reflected * gloss
+    image["occlusion"][hit] = np.stack([dark, dark + albedo * (ambient + whole) + reflected], 1)
     image["shiny"][hit] = shiny
     image["stepped"][hit] = stepped
     # Only the rays' share is a band: Pika's probes are compared exactly.
@@ -2116,12 +2157,13 @@ def usdrecord(scene, out, width, times, host):
 def references(scene, width, height, host, log):
     """`log` is the render's, beside which its probes lie."""
     stage = Usd.Stage.Open(scene)
-    probes = baked(log.replace(".log", ".probes"))
+    shown = times(stage)
+    bakes = baked(log.replace(".log", ".probes"), len(shown))
     name = os.path.splitext(os.path.basename(scene))[0]
     lowered, lit, thin = name in BUDGET, name in CAMERA_LIT, name in THIN
     controls = [c for c in CONTROLS if c != "frame 1's reference"]
     out = {}
-    for t in times(stage):
+    for t, probes in zip(shown, bakes):
         centre = trace(stage, t, width, height, 1, host, lowered, lit, probes)
         base = reference(stage, t, width, height, host, lowered, lit, thin, probes, None, centre)
         out[t] = {None: base} | {c: reference(stage, t, width, height, host, lowered, lit, thin, probes, c,
@@ -2306,7 +2348,8 @@ def main():
         agains = {s: render.submit(husk, s, again, times(stages[s])) for s in husked
                   if os.path.basename(s)[:-5] in REPEATED}
         shown = usdrecord_host()._replace(shows_sky=True)
-        hosts = {s: [usdrecord_host()] + [shown] * (os.path.basename(s)[:-5] in SHOWN) for s in scenes}
+        hosts = {s: [] if os.path.basename(s)[:-5] in HUSK_ONLY
+                 else [usdrecord_host()] + [shown] * (os.path.basename(s)[:-5] in SHOWN) for s in scenes}
         records = {(s, host): render.submit(usdrecord, s, out, sizes[s][0], times(stages[s]), host)
                    for s in scenes for host in hosts[s]} if record else {}
         # A reference shades with the probes its render baked.

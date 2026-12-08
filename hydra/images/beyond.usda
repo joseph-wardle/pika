@@ -1,6 +1,6 @@
 #usda 1.0
 (
-    doc = """A clay wall under a constant dome light, with a block standing just outside the view 1.6 to 3 units in front of it: past occlusion's reach, but within twice it. Two specks 300 units behind the camera stretch the probe grid to cells of about 3 units, which see too little of the block to darken the wall, so occlusion, not the probes, is the darker there and its reach shows. Frame 2 draws the camera in."""
+    doc = """A clay wall under a constant dome light, with a block standing just outside the view 1.6 to 3 units in front of it: past occlusion's reach, but within twice it. Two specks 300 units behind the camera stretch the probe grid to cells of about 3 units, which see too little of the block to darken the wall, so occlusion, not the probes, is the darker there and its reach shows. It authors pika:occlusionDistance = 1.5, so only husk, which passes render settings, draws it. Frame 2 draws the camera in."""
     subLayers = [@settings.usda@]
     startTimeCode = 1
     endTimeCode = 2
@@ -50,4 +50,12 @@ def Mesh "specks"
 def DomeLight "dome"
 {
     float inputs:intensity = 1
+}
+
+over "render"
+{
+    over "settings"
+    {
+        custom float pika:occlusionDistance = 1.5
+    }
 }
