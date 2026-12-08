@@ -118,7 +118,16 @@ impl Instance {
         // ash's `values` takes bytes, so it would count four values instead of one.
         sync.value_count = 1;
         sync.p_values = (&raw const sync_on).cast();
-        let settings = [sync];
+        // The bake's capture reads fewer of a surface's inputs than its vertex stage writes, since
+        // the furnace has no lights or reflections. That only wastes interpolation.
+        let consumed = c"WARNING-Shader-OutputNotConsumed".as_ptr();
+        let mut filter = vk::LayerSettingEXT::default()
+            .layer_name(VALIDATION_LAYER)
+            .setting_name(c"message_id_filter")
+            .ty(vk::LayerSettingTypeEXT::STRING);
+        filter.value_count = 1;
+        filter.p_values = (&raw const consumed).cast();
+        let settings = [sync, filter];
         let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
         let mut messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
             .message_severity(

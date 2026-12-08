@@ -2,7 +2,7 @@
 
     python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
         <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda> <sealed.usda> \
-        <holed.usda>
+        <holed.usda> <glowing.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -19,7 +19,7 @@ from PySide6.QtCore import QSize
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat
 from PySide6.QtOpenGL import QOpenGLFramebufferObject
 from PySide6.QtWidgets import QApplication
-from pxr import Gf, Usd, UsdGeom, UsdImagingGL, UsdShade
+from pxr import Gf, Usd, UsdGeom, UsdImagingGL, UsdLux, UsdShade
 
 SIZE = 64
 # Seconds a material's build may take before the check gives up.
@@ -36,15 +36,29 @@ OPENING = 0.05
 LAYER = 38 * 38
 MOVED = LAYER * 0.4
 MOVING = 0.01
-# The sealed box's mean inside, in 8-bit levels.
-SEALED = 1
+# The sealed box's mean inside, in 8-bit levels. The probes' blend reaches a cell past its walls,
+# for the dome and the bounce alike, and no screen-space occlusion inside hides it.
+SEALED = 2.5
+# The glowing box's walls' emission and diffuse colour.
+GLOW = 1
+ALBEDO = 0.8
+# Of the glowing box's bounced light: the lists let a few rays out at its edges, and the probes
+# gather over the second pass while the surfels still converge.
+BOUNCED = 0.1
 # src/grid.rs STEPS, a bake's steps.
 STEPS = 128
+# src/grid.rs PAUSED and MOVING, a bake's GPU budget a frame, in ms.
+PAUSED_MS = 30
+MOVING_MS = 4
+# A slice's GPU time past its budget, since it is sized by the step timed a frame before.
+OVER = 1.5
 # Calls a converged still is rendered again, which must draw nothing.
 STILL = 8
 # Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
 # 8-bit levels.
 ROUGHNESS = 0.45
+# The trough's occlusion distance, in scene units.
+REACH = 1.5
 
 
 def gl_context():
@@ -209,6 +223,8 @@ def roughness(image, final):
 def settles(path, fbo):
     """Occlusion's noise averages out as a still accumulates."""
     engine, stage, params = scene(path)
+    # A reach the trough's walls fill, past the probe cell the default would take.
+    engine.SetRendererSetting("pika:occlusionDistance", REACH)
     images = {s: image for image, s in accumulate(engine, stage, params, fbo)}
     final = images[SAMPLES - 1]
     first, last = roughness(images[0], final), roughness(final, final)
@@ -342,7 +358,7 @@ def mean_level(path, fbo):
 def dark(sealed, holed, fbo):
     """A box a few cells across, sealed under a bright dome, is dark inside, and lit through a
     hole in the wall behind the camera. The probes' blend still reaches a cell past the walls
-    there, so dark is under a level of 255 on average, not black."""
+    there, so dark is a few levels of 255 on average, not black."""
     lit = mean_level(holed, fbo)
     if lit < 2 * SEALED:
         sys.exit(f"engine: the control failed: the holed box is {lit:.2f} of 255 inside")
@@ -363,6 +379,25 @@ def baked(path, fbo):
         return f.read()
 
 
+def glows(glowing, fbo):
+    """The probes inside a closed box whose walls glow gather their light bounced to E/(1 − ρ),
+    where one bounce gives E(1 + ρ)."""
+    rows = baked(glowing, fbo).decode().split("bake ")[-1].strip().split("\n")[1:]
+    probes = [[float(v) for v in r.split()] for r in rows]
+    inside = [p for p in probes if p[3] and all(0 < x < 1 for x in p[:3])]
+    if not inside:
+        sys.exit("engine: the glowing box baked no valid probes inside it")
+    # Grey, so red's mean stands for all three.
+    bounced = sum(p[8] for p in inside) / len(inside)
+    expected, once = GLOW / (1 - ALBEDO), GLOW * (1 + ALBEDO)
+    if abs(bounced / expected - 1) > BOUNCED:
+        sys.exit(f"engine: the glowing box's probes gather {bounced:.3f}, not {expected:.3f}")
+    if abs(once / expected - 1) <= BOUNCED:
+        sys.exit(f"engine: the control failed: one bounce, {once:.3f}, reads as {expected:.3f}")
+    print(f"engine: the glowing box's {len(inside)} probes gather {bounced:.3f}, {expected:.3f} "
+          f"expected and {once:.3f} after one bounce")
+
+
 def repeats(partitions, fbo):
     """Two sessions bake the same probes to the bit, though the surfels' order in a list is not."""
     first, second = baked(partitions, fbo), baked(partitions, fbo)
@@ -379,15 +414,17 @@ def repeats(partitions, fbo):
 
 
 def bake_steps(path, fbo, edit=None):
-    """Each frame's bake steps in a fresh session until it converges, with `edit(stage, params)`
-    made after the first frame that bakes, and the session."""
+    """Each baking frame's steps and their GPU ms in a fresh session until it converges, with
+    `edit(stage, params)` made after the first, and the session."""
     engine, stage, params = scene(path)
     steps = []
     deadline = time.monotonic() + PATIENCE
     while True:
         frame(engine, stage, params, fbo)
-        steps.append(int(engine.GetRenderStats()["probe_steps"]))
-        if edit and steps[-1]:
+        stats = engine.GetRenderStats()
+        if stats["probe_steps"]:
+            steps.append((int(stats["probe_steps"]), stats["gpu_probes_ms"]))
+        if edit and steps:
             edit(stage, params)
             edit = None
         if engine.IsConverged():
@@ -405,26 +442,41 @@ def guides(stage, params):
     params.showGuides = True
 
 
+def domed(stage, params):
+    UsdLux.DomeLight.Define(stage, "/world/sky")
+
+
 def slices(partitions, fbo):
-    """A still view's bake runs once, one untimed step then the rest in the budget, and then draws
-    nothing. A static mesh moved or the render tags changed mid-bake starts it again. The scene is
-    too small for the budget to split the rest."""
+    """A still view's bake runs once, one untimed step then the rest in slices of the still budget,
+    not the moving one, and then draws nothing. A static mesh moved or the render tags changed
+    mid-bake starts it again from a new capture, and a dome added from the same one."""
     steps, (engine, stage, params) = bake_steps(partitions, fbo)
-    if [s for s in steps if s] != [1, STEPS - 1]:
-        sys.exit(f"engine: a still bake took {steps} steps a frame, not 1 then {STEPS - 1}")
+    counts, spent = [s for s, _ in steps], max(ms for _, ms in steps[1:])
+    if counts[0] != 1 or sum(counts) != STEPS or spent > OVER * PAUSED_MS:
+        sys.exit(f"engine: a still bake took {steps} steps and GPU ms a frame, not 1 step then "
+                 f"{STEPS - 1} within {OVER * PAUSED_MS} ms a frame")
+    if spent <= OVER * MOVING_MS:
+        sys.exit(f"engine: the control failed: the still bake's slices {steps} fit the moving budget")
     drawn = engine.GetRenderStats()["frames"]
     for _ in range(STILL):
         frame(engine, stage, params, fbo)
     if not engine.IsConverged() or engine.GetRenderStats()["frames"] != drawn:
         sys.exit("engine: a converged still bake drew again")
-    for name, edit in (("a static mesh moved", nudged), ("guides shown", guides)):
-        restarted, _ = bake_steps(partitions, fbo, edit)
-        if sum(restarted) <= STEPS:
-            sys.exit(f"engine: the control failed: with {name} mid-bake, it took {sum(restarted)} steps")
-    print(f"engine: a still bake took 1 step then {STEPS - 1}, then drew nothing")
+    edits = (("a static mesh moved", nudged, 2), ("guides shown", guides, 2),
+             ("a dome added", domed, 1))
+    for name, edit, captures in edits:
+        restarted, (engine, _, _) = bake_steps(partitions, fbo, edit)
+        total = sum(s for s, _ in restarted)
+        captured = engine.GetRenderStats()["captured"]
+        if total <= STEPS or captured != captures:
+            sys.exit(f"engine: with {name} mid-bake, the bake took {total} steps from {captured:.0f} "
+                     f"captures, not over {STEPS} from {captures}")
+    print(f"engine: a still bake took 1 step then {counts[1:]}, at most {spent:.1f} GPU ms a frame, "
+          "then drew nothing, and a dome added mid-bake relit it from the same capture")
 
 
-def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed):
+def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed,
+         glowing):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -515,11 +567,12 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     captures(floor, floors, fbo)
     sees(box, lidless, partitions, fbo)
     dark(sealed, holed, fbo)
+    glows(glowing, fbo)
     repeats(partitions, fbo)
     slices(partitions, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 13:
+    if len(sys.argv) != 14:
         sys.exit(__doc__)
     main(*sys.argv[1:])

@@ -207,6 +207,20 @@ pub struct Geometry {
     tangent: Tangent,
 }
 
+/// Must match `Geometry` in `shaders/view.slang`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Constants {
+    points: vk::DeviceAddress,
+    normals: vk::DeviceAddress,
+    smooth: vk::DeviceAddress,
+    vertices: vk::DeviceAddress,
+    texcoord: vk::DeviceAddress,
+    vertex_texcoord: vk::DeviceAddress,
+    tangents: vk::DeviceAddress,
+    instances: vk::DeviceAddress,
+}
+
 pub struct Addresses {
     pub points: vk::DeviceAddress,
     pub previous_points: vk::DeviceAddress,
@@ -227,6 +241,21 @@ pub struct Addresses {
     pub record_words: vk::DeviceAddress,
     pub count: u32,
     pub instance_count: u32,
+}
+
+impl Addresses {
+    pub fn constants(&self) -> Constants {
+        Constants {
+            points: self.points,
+            normals: self.normals,
+            smooth: self.smooth,
+            vertices: self.vertices,
+            texcoord: self.texcoord,
+            vertex_texcoord: self.vertex_texcoord,
+            tangents: self.tangents,
+            instances: self.instances,
+        }
+    }
 }
 
 pub struct Update {
@@ -506,17 +535,41 @@ impl Geometry {
         Some(self.draws.as_ref().map_or(Vec::new(), |d| d.moved(moved)))
     }
 
-    /// Draws every instance of `meshes`, with `first_instance` an index into the instances.
-    pub fn records_of(&self, meshes: &BTreeSet<u64>) -> Vec<vk::DrawIndexedIndirectCommand> {
+    /// Draws every instance of `meshes`, with `first_instance` an index into the instances, and the
+    /// groups that index the draws by material.
+    pub fn records_of(
+        &self,
+        meshes: &BTreeSet<u64>,
+    ) -> (Vec<vk::DrawIndexedIndirectCommand>, Vec<Group>) {
         let Some(t) = self.draws.as_ref().map(|d| &d.tables) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let rows = meshes.iter().filter_map(|id| t.rows.get(id)).flatten();
-        rows.map(|row| vk::DrawIndexedIndirectCommand {
-            instance_count: row.instances.len() as u32,
-            ..t.records[row.record as usize]
-        })
-        .collect()
+        let instances: HashMap<u32, u32> = rows
+            .map(|row| (row.record, row.instances.len() as u32))
+            .collect();
+        let (mut records, mut groups) = (Vec::new(), Vec::new());
+        for group in &t.groups {
+            let first = records.len() as u32;
+            for record in group.first..group.first + group.count {
+                if let Some(&instance_count) = instances.get(&record) {
+                    records.push(vk::DrawIndexedIndirectCommand {
+                        instance_count,
+                        ..t.records[record as usize]
+                    });
+                }
+            }
+            let count = records.len() as u32 - first;
+            if count > 0 {
+                let material = group.material;
+                groups.push(Group {
+                    material,
+                    first,
+                    count,
+                });
+            }
+        }
+        (records, groups)
     }
 
     pub fn instances(&self) -> impl Iterator<Item = (&Instance, &[f32; 6])> {

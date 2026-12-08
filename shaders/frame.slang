@@ -472,13 +472,22 @@ float unoccluded(float3 N)
     return whole > 0 ? 1 - occluded / whole : 1;
 }
 
-// The probes' L1 sky visibility at the surface, from the 8 around it, each by its trilinear weight
-// and DDGI's wrap toward N, skipping invalid ones. Unseen before a bake or with none valid near.
-float4 sky_visibility(float3 N)
+// L1 at the surface, as `Probe` holds it.
+struct Probed
 {
+    float4 visibility;
+    float4 bounce[3];
+};
+
+// The probes' L1 at the surface, from the 8 around it, each by its trilinear weight and DDGI's
+// wrap toward N, skipping invalid ones. All sky and no bounce before a bake or with none valid
+// near.
+Probed probed(float3 N)
+{
+    Probed unseen = { float4(1, 0, 0, 0), { float4(0), float4(0), float4(0) } };
     Probes g = view->probes;
     if (g.cells.x == 0)
-        return float4(1, 0, 0, 0);
+        return unseen;
     // Half a cell off the face toward the eye, as EEVEE's normal bias, so probes behind drop out.
     float3 n = dot(shadow_normal, slice_view) < 0 ? -shadow_normal : shadow_normal;
     float3 x = surface + g.cell / 2 * n;
@@ -486,7 +495,7 @@ float4 sky_visibility(float3 N)
     // Clamped, so a surface past the grid takes its edge.
     int3 low = clamp(int3(floor(c)), 0, int3(g.cells) - 2);
     float3 f = saturate(c - low);
-    float4 sum = 0;
+    Probed sum = { float4(0), { float4(0), float4(0), float4(0) } };
     float total = 0;
     for (uint i = 0; i < 8; i++)
     {
@@ -498,23 +507,39 @@ float4 sky_visibility(float3 N)
         float3 to = point.xyz - x;
         float facing = length(to) > 0 ? (dot(normalize(to), N) + 1) / 2 : 1;
         float w = t.x * t.y * t.z * point.w * (facing * facing);
-        uint2 h = g.probes[p];
-        sum += w * float4(unpackHalf2x16ToFloat(h.x), unpackHalf2x16ToFloat(h.y));
+        Probe probe = g.probes[p];
+        sum.visibility += w * unpacked(probe.visibility);
+        for (uint c = 0; c < 3; c++)
+            sum.bounce[c] += w * unpacked(probe.bounce[c]);
         total += w;
     }
-    return total > 0 ? sum / total : float4(1, 0, 0, 0);
+    if (total == 0)
+        return unseen;
+    sum.visibility /= total;
+    for (uint c = 0; c < 3; c++)
+        sum.bounce[c] /= total;
+    return sum;
 }
 
 // Over the cosine lobe about N, for L1 2/3 of the linear term.
-float lobe_visibility(float4 v, float3 N)
+float lobe(float4 l1, float3 N)
 {
-    return saturate(v.x + 2.0 / 3 * dot(v.yzw, N));
+    return l1.x + 2.0 / 3 * dot(l1.yzw, N);
 }
 
-// No multi-bounce fit, which bounced light would count twice.
+float lobe_visibility(float4 v, float3 N)
+{
+    return saturate(lobe(v, N));
+}
+
+// Irradiance over π, as the dome's. Occlusion keeps the near contacts the probes are too coarse
+// for, from the bounce as from the sky. No multi-bounce fit, which the bounce would count twice.
 float3 mx_environment_irradiance(float3 N)
 {
-    return dome_irradiance(N) * min(unoccluded(N), lobe_visibility(sky_visibility(N), N));
+    Probed p = probed(N);
+    float open = unoccluded(N);
+    float3 bounce = max(float3(lobe(p.bounce[0], N), lobe(p.bounce[1], N), lobe(p.bounce[2], N)), 0);
+    return dome_irradiance(N) * min(open, lobe_visibility(p.visibility, N)) + bounce * open;
 }
 
 // The open share of a reflection along L: a cosine lobe w either side in each slice, w fitted to
@@ -541,7 +566,7 @@ float reflection_unoccluded(float3 N, float3 L, float alpha)
         occluded += l * hidden(s, s.occluded & ~(1u | 1u << (SECTORS - 1)), n, x, y);
     }
     float open = whole > 0 ? 1 - occluded / whole : 1;
-    float4 v = sky_visibility(N);
+    float4 v = probed(N).visibility;
     float seen = lerp(saturate(v.x), lobe_visibility(v, N), matte(alpha));
     return min(lerp(open, unoccluded(N), matte(alpha)), seen);
 }
@@ -549,5 +574,5 @@ float reflection_unoccluded(float3 N, float3 L, float alpha)
 // A refracted ray passes into the room behind, which only the probes' mean visibility knows of.
 float refraction_unoccluded(float3 N)
 {
-    return saturate(sky_visibility(N).x);
+    return saturate(probed(N).visibility.x);
 }

@@ -1,18 +1,23 @@
 //! The surfels: points on the static meshes, captured for the bake into a reserve held for the
 //! session, as the shadow pool is, so textures never see the bake come and go. Lists along a
-//! direction link each to its neighbours along it.
+//! direction link each to its neighbours along it, and their light steps along the links.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ash::vk;
 
-use crate::geometry::{Addresses, Geometry};
+use crate::dome;
+use crate::geometry::{self, Addresses, Geometry};
 use crate::gpu::{self, Buffer};
 use crate::grid::Grid;
+use crate::need::Footprint;
+use crate::shade::Shade;
 
-/// Must match `Surfel` in `shaders/surfel.slang`.
-const BYTES: u64 = 24;
-/// 96 MB.
+/// Must match `Surfel` in `shaders/square.slang`.
+pub const BYTES: u64 = 40;
+/// `Irradiance` in `shaders/square.slang`.
+const LIGHT: u64 = 16;
+/// 160 MB, and twice 64 MB of light.
 pub const RESERVE: u32 = 1 << 22;
 /// Surfels across a probe cell, a hypothesis to measure on ALab.
 const PER_CELL: f32 = 4.0;
@@ -21,10 +26,11 @@ const SIDE: u32 = 4096;
 /// A coarsened capture's room for rasterising a little unevenly.
 const MARGIN: f32 = 1.05;
 
-/// Must match `Push` in `shaders/surfel.slang`.
+/// Must match `Capture` in `shaders/furnace.slang`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Push {
+struct Capture {
+    geometry: geometry::Constants,
     low: [f32; 3],
     spacing: f32,
     high: [f32; 3],
@@ -32,13 +38,25 @@ struct Push {
     extent: [u32; 2],
     reserve: u32,
     unused: u32,
-    points: vk::DeviceAddress,
-    normals: vk::DeviceAddress,
-    smooth: vk::DeviceAddress,
-    vertices: vk::DeviceAddress,
-    instances: vk::DeviceAddress,
     surfels: vk::DeviceAddress,
     count: vk::DeviceAddress,
+}
+
+/// Must match `Push` in `shaders/bounce.slang`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BouncePush {
+    direction: [f32; 3],
+    sample: u32,
+    first: u32,
+    count: u32,
+    stride: u32,
+    spacing: f32,
+    dome: vk::DeviceAddress,
+    surfels: vk::DeviceAddress,
+    links: vk::DeviceAddress,
+    from: vk::DeviceAddress,
+    into: vk::DeviceAddress,
 }
 
 #[derive(PartialEq)]
@@ -52,12 +70,16 @@ enum State {
 pub struct Surfels {
     // A copy of the owner's device table. The owner's device outlives this, by field order.
     device: ash::Device,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
     /// Allocated by the first capture.
     reserve: Option<Buffer>,
+    /// Two copies, each step reading one and writing the other, allocated with the reserve.
+    light: Option<[Buffer; 2]>,
+    /// The dome a step's light reads past the last surfel, written by the host.
+    dome: Buffer,
     /// The static meshes' draws, written by the host.
     records: Option<Buffer>,
+    /// One `Capture` an axis, written by the host.
+    captures: Buffer,
     count: Buffer,
     grid: Option<Grid>,
     meshes: BTreeSet<u64>,
@@ -65,56 +87,37 @@ pub struct Surfels {
     state: State,
     /// How many the reserve holds.
     pub held: u32,
+    /// Captures recorded this session.
+    pub captured: u32,
     warned: bool,
     lists: Lists,
+    propagate: gpu::Compute,
 }
 
 impl Surfels {
-    pub fn new(device: &gpu::Device, spirv: &[u32], lists: &[u32]) -> Result<Self, String> {
-        let d = &device.raw;
+    pub fn new(device: &gpu::Device, lists: &[u32], bounce: &[u32]) -> Result<Self, String> {
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let count =
+        let storage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-            .size(size_of::<Push>() as u32)];
-        let layout_info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push);
-        let mut s = Self {
-            device: d.clone(),
-            layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
+        let captures = 3 * size_of::<Capture>() as u64;
+        Ok(Self {
+            device: device.raw.clone(),
             reserve: None,
+            light: None,
+            dome: Buffer::host(device, size_of::<dome::Constants>() as u64, storage, host)?,
             records: None,
-            count: Buffer::host(device, 4, count, host)?,
+            captures: Buffer::host(device, captures, storage, host)?,
+            count: Buffer::host(device, 4, storage, host)?,
             grid: None,
             meshes: BTreeSet::new(),
             spacing: 0.0,
             state: State::Held,
             held: 0,
+            captured: 0,
             warned: false,
             lists: Lists::new(device, lists)?,
-        };
-        // SAFETY: the device is alive and `layout_info` outlives the call.
-        s.layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
-            .map_err(|e| format!("vkCreatePipelineLayout failed: {e}"))?;
-        let module_info = vk::ShaderModuleCreateInfo::default().code(spirv);
-        // SAFETY: the device is alive and `module_info` outlives the call.
-        let module = unsafe { d.create_shader_module(&module_info, None) }
-            .map_err(|e| format!("vkCreateShaderModule failed: {e}"))?;
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-        let built = gpu::graphics(
-            d,
-            s.layout,
-            module,
-            [c"vs", c"fs"],
-            &[],
-            vk::Format::UNDEFINED,
-            depth,
-        );
-        // SAFETY: the pipeline is built, so nothing uses the shader module any more.
-        unsafe { d.destroy_shader_module(module, None) };
-        s.pipeline = built?;
-        Ok(s)
+            propagate: gpu::Compute::new(device, bounce, c"propagate", size_of::<BouncePush>())?,
+        })
     }
 
     /// Captures `meshes` over `grid` and a cell past it next, at `PER_CELL` across a cell unless a
@@ -138,19 +141,22 @@ impl Surfels {
         self.state == State::Held
     }
 
-    /// Records a capture if one is due, after the geometry update and outside a render pass. No
-    /// GPU work may be pending.
+    /// Records a capture if one is due, after the geometry and materials update and outside a
+    /// render pass. It waits for the materials' builds and for their textures to land at its
+    /// `footprints`, so what it captures doesn't depend on what the camera saw. No GPU work may be
+    /// pending.
     pub fn capture(
         &mut self,
         device: &gpu::Device,
         cb: vk::CommandBuffer,
         geometry: &Geometry,
         addresses: Option<&Addresses>,
+        shade: &Shade,
     ) -> Result<(), String> {
-        let (State::Due, Some(grid)) = (&self.state, self.grid) else {
+        let (State::Due, Some(grid), true) = (&self.state, self.grid, shade.settled()) else {
             return Ok(());
         };
-        let records = geometry.records_of(&self.meshes);
+        let (records, groups) = geometry.records_of(&self.meshes);
         let (Some(g), false) = (addresses, records.is_empty()) else {
             self.state = State::Held;
             return Ok(());
@@ -169,11 +175,16 @@ impl Surfels {
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let reserve = match &mut self.reserve {
             Some(b) => b,
-            slot => slot.insert(Buffer::device_local(
-                device,
-                RESERVE as u64 * BYTES,
-                storage,
-            )?),
+            slot => {
+                let cleared = storage | vk::BufferUsageFlags::TRANSFER_DST;
+                let light = || Buffer::device_local(device, RESERVE as u64 * LIGHT, cleared);
+                self.light = Some([light()?, light()?]);
+                slot.insert(Buffer::device_local(
+                    device,
+                    RESERVE as u64 * BYTES,
+                    storage,
+                )?)
+            }
         };
         self.count.bytes().fill(0);
         let [low, high] = reach(grid);
@@ -191,14 +202,9 @@ impl Surfels {
             );
         let d = &self.device;
         for axis in 0..3 {
-            // Across the image, then up it, as `turned` in the shader orders them.
-            let side = |k: usize| {
-                let a = (axis + 1 + k) % 3;
-                let length = high[a] - low[a];
-                ((length / self.spacing).ceil() as u32).clamp(1, SIDE)
-            };
-            let extent = [side(0), side(1)];
-            let push = Push {
+            let extent = extent(axis, low, high, self.spacing);
+            let capture = Capture {
+                geometry: g.constants(),
                 low,
                 spacing: self.spacing,
                 high,
@@ -206,14 +212,13 @@ impl Surfels {
                 extent,
                 reserve: RESERVE,
                 unused: 0,
-                points: g.points,
-                normals: g.normals,
-                smooth: g.smooth,
-                vertices: g.vertices,
-                instances: g.instances,
                 surfels: reserve.address,
                 count: self.count.address,
             };
+            let at = axis * size_of::<Capture>();
+            let bytes = gpu::bytes(std::slice::from_ref(&capture));
+            self.captures.bytes()[at..at + bytes.len()].copy_from_slice(bytes);
+            let address = self.captures.address + at as u64;
             let area = vk::Rect2D {
                 offset: vk::Offset2D::default(),
                 extent: vk::Extent2D {
@@ -221,36 +226,15 @@ impl Surfels {
                     height: extent[1],
                 },
             };
-            let viewport = vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: extent[0] as f32,
-                height: extent[1] as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            };
             let rendering = vk::RenderingInfo::default()
                 .render_area(area)
                 .layer_count(1);
-            let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
-            let stride = size_of::<vk::DrawIndexedIndirectCommand>() as u32;
             // SAFETY: recording outside a render pass, with handles from this device. Each side is
-            // within Vulkan's least framebuffer size, and the records index the geometry's buffers.
+            // within Vulkan's least framebuffer size.
+            unsafe { d.cmd_begin_rendering(cb, &rendering) };
+            shade.capture(cb, area, g.indices, &groups, records_buffer.raw, address);
+            // SAFETY: ends the rendering begun above, with handles from this device.
             unsafe {
-                d.cmd_begin_rendering(cb, &rendering);
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-                d.cmd_set_viewport(cb, 0, &[viewport]);
-                d.cmd_set_scissor(cb, 0, &[area]);
-                let push = gpu::bytes(std::slice::from_ref(&push));
-                d.cmd_push_constants(cb, self.layout, stages, 0, push);
-                d.cmd_bind_index_buffer(cb, g.indices, 0, vk::IndexType::UINT32);
-                d.cmd_draw_indexed_indirect(
-                    cb,
-                    records_buffer.raw,
-                    0,
-                    records.len() as u32,
-                    stride,
-                );
                 d.cmd_end_rendering(cb);
                 d.cmd_pipeline_barrier2(
                     cb,
@@ -258,8 +242,20 @@ impl Surfels {
                 );
             }
         }
+        self.captured += 1;
         self.state = State::Counting;
         Ok(())
+    }
+
+    /// While a capture is due, its need of each material's textures. Each axis sees a surface at a
+    /// pixel a spacing, so one axis stands for all three. Moving meshes in the box add theirs too.
+    pub fn footprints(&self, geometry: &Geometry) -> BTreeMap<u64, Footprint> {
+        let (State::Due, Some(grid)) = (&self.state, self.grid) else {
+            return BTreeMap::new();
+        };
+        let [low, high] = reach(grid);
+        let extent = extent(2, low, high, self.spacing);
+        geometry.footprints(&along_z(low, high, extent, self.spacing), extent)
     }
 
     /// Reads a capture's count after the frame's wait. One past the reserve is captured again
@@ -308,14 +304,89 @@ impl Surfels {
         self.lists.record(device, cb, surfels, self.held, &along)
     }
 
+    /// Records the light the first step reads cleared, before a bake. The caller orders reads
+    /// after.
+    pub fn unlit(&self, cb: vk::CommandBuffer) {
+        let (Some([first, _]), 1..) = (&self.light, self.held) else {
+            return;
+        };
+        let size = u64::from(self.held) * LIGHT;
+        // SAFETY: recording outside a render pass, into this device's buffer, which holds `held`.
+        unsafe { self.device.cmd_fill_buffer(cb, first.raw, 0, size, 0) };
+    }
+
+    /// Links `listed`, then records the light's `sample`th step along it, from 1 after `unlit`,
+    /// outside a render pass. Returns the light written. The caller orders the lists' writes
+    /// before, and reads of the light after.
+    pub fn propagate(
+        &mut self,
+        cb: vk::CommandBuffer,
+        listed: &Listed,
+        sample: u32,
+        dome: &dome::Constants,
+    ) -> vk::DeviceAddress {
+        let (Some(light), Some(links)) = (&self.light, self.lists.links()) else {
+            return 0;
+        };
+        let bytes = gpu::bytes(std::slice::from_ref(dome));
+        self.dome.bytes()[..bytes.len()].copy_from_slice(bytes);
+        let step = sample as usize - 1;
+        let (from, into) = (&light[step % 2], &light[(step + 1) % 2]);
+        let push = |first, count, stride| BouncePush {
+            direction: listed.square.direction,
+            sample,
+            first,
+            count,
+            stride,
+            spacing: self.spacing,
+            dome: self.dome.address,
+            surfels: listed.surfels,
+            links: links.address,
+            from: from.address,
+            into: into.address,
+        };
+        self.lists.link(cb, listed);
+        barrier(&self.device, cb);
+        let surfels = 0..listed.held;
+        self.propagate.record(cb, &[surfels], push);
+        into.address
+    }
+
     pub fn memory(&self) -> gpu::Memory {
         let mut memory = self.count.memory();
+        memory += self.dome.memory();
         memory += self.lists.memory();
-        for b in self.reserve.iter().chain(&self.records) {
+        let light = self.light.iter().flatten();
+        for b in self.reserve.iter().chain(&self.records).chain(light) {
             memory += b.memory();
         }
         memory
     }
+}
+
+/// The capture's pixels looking along `axis`: across the image, then up it, as `turned` in
+/// `shaders/furnace.slang` orders them.
+fn extent(axis: usize, low: [f32; 3], high: [f32; 3], spacing: f32) -> [u32; 2] {
+    let side = |k: usize| {
+        let a = (axis + 1 + k) % 3;
+        ((high[a] - low[a]) / spacing)
+            .ceil()
+            .clamp(1.0, SIDE as f32) as u32
+    };
+    [side(0), side(1)]
+}
+
+/// The capture's view down z as a view-projection, as `captured` in `shaders/furnace.slang`
+/// projects.
+fn along_z(low: [f32; 3], high: [f32; 3], extent: [u32; 2], spacing: f32) -> [[f32; 4]; 4] {
+    let [x, y] = extent.map(|n| n as f32 * spacing);
+    let z = high[2] - low[2];
+    [
+        [2.0 / x, 0.0, 0.0, -2.0 * low[0] / x - 1.0],
+        [0.0, 2.0 / y, 0.0, -2.0 * low[1] / y - 1.0],
+        [0.0, 0.0, 1.0 / z, -low[2] / z],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 }
 
 /// The capture's box, a cell past `grid`, since a surface on the grid's face would clip, and
@@ -324,17 +395,6 @@ fn reach(grid: Grid) -> [[f32; 3]; 2] {
     let low = grid.origin.map(|o| o - grid.cell);
     let high = std::array::from_fn(|a| grid.origin[a] + (grid.cells[a] + 1) as f32 * grid.cell);
     [low, high]
-}
-
-impl Drop for Surfels {
-    fn drop(&mut self) {
-        // SAFETY: every handle was created on this device or is null, and the owner's target waited
-        // for the device to go idle before this drops, by field order.
-        unsafe {
-            self.device.destroy_pipeline(self.pipeline, None);
-            self.device.destroy_pipeline_layout(self.layout, None);
-        }
-    }
 }
 
 /// Lists across the square at most, so the starts take 16 MB.
@@ -590,4 +650,34 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 fn normalize(a: [f32; 3]) -> [f32; 3] {
     let length = dot(a, a).sqrt();
     a.map(|v| v / length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::need;
+
+    const LOW: [f32; 3] = [-2.0, 1.0, 3.0];
+    const HIGH: [f32; 3] = [8.0, 6.0, 7.0];
+    const SPACING: f32 = 0.5;
+    const EXTENT: [u32; 2] = [20, 10];
+
+    fn scaled(s: f32) -> [[f32; 4]; 3] {
+        [[s, 0.0, 0.0, 0.0], [0.0, s, 0.0, 0.0], [0.0, 0.0, s, 0.0]]
+    }
+
+    #[test]
+    fn the_capture_needs_a_texel_a_spacing_inside_its_box_and_nothing_past_it() {
+        let projection = along_z(LOW, HIGH, EXTENT, SPACING);
+        let inside = [0.0, 2.0, 4.0, 1.0, 3.0, 5.0];
+        let need = |world: [[f32; 4]; 3], bounds: [f32; 6]| {
+            need::uv_per_pixel(&projection, EXTENT, &world, &bounds, 3.0)
+        };
+        let at = need(scaled(1.0), inside).unwrap();
+        assert!((at - 3.0 * SPACING).abs() < 1e-5, "{at}");
+        let twice = need(scaled(2.0), [0.0, 1.0, 2.0, 0.5, 1.5, 2.5]).unwrap();
+        assert!((twice - 3.0 / 2.0 * SPACING).abs() < 1e-5, "{twice}");
+        // The control: past the box's far side.
+        assert_eq!(need(scaled(1.0), [0.0, 2.0, 8.0, 1.0, 3.0, 9.0]), None);
+    }
 }

@@ -1,0 +1,41 @@
+#usda 1.0
+(
+    doc = """box.usda's closed unit box, its walls glowing white with diffuse colour 0.8, whose
+    probes hydra/engine.py checks gather the walls' light bounced to E/(1 − ρ). Flat normals, as
+    smoothed ones would tilt its surfels off the walls' planes."""
+    defaultPrim = "world"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "world"
+{
+    def Mesh "box" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3]
+        point3f[] points = [(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)]
+        normal3f[] normals = [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] (
+            interpolation = "uniform"
+        )
+        rel material:binding = </world/glow>
+    }
+
+    def Material "glow"
+    {
+        token outputs:surface.connect = </world/glow/surface.outputs:out>
+
+        def Shader "surface"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 1
+            color3f inputs:base_color = (0.8, 0.8, 0.8)
+            # No specular layer to take from the diffuse, which UsdPreviewSurface always has.
+            float inputs:specular = 0
+            float inputs:emission = 1
+            color3f inputs:emission_color = (1, 1, 1)
+            token outputs:out
+        }
+    }
+}

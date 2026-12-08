@@ -255,8 +255,9 @@ pub fn lists(device: &gpu::Device, shader: &Shader) -> Result<bool, String> {
         && down.climbs + down.skips == 0)
 }
 
-/// Surfels in `PLANES` square lattices stacked along `normal`, each as `[position, normal]`.
-fn planes(normal: [f32; 3]) -> Vec<[f32; 6]> {
+/// Surfels in `PLANES` square lattices stacked along `normal`, each as `[position, normal]` and
+/// black.
+fn planes(normal: [f32; 3]) -> Vec<[f32; 10]> {
     let n = normalize(normal);
     let e = normalize(cross(n, [n[1], n[2], n[0]]));
     let f = cross(n, e);
@@ -265,7 +266,7 @@ fn planes(normal: [f32; 3]) -> Vec<[f32; 6]> {
         for i in 0..LATTICE * LATTICE {
             let [a, b] = [i % LATTICE, i / LATTICE].map(|v| v as f32 * SPACING);
             let p: [f32; 3] = std::array::from_fn(|c| a * e[c] + b * f[c] + k as f32 * GAP * n[c]);
-            surfels.push([p[0], p[1], p[2], n[0], n[1], n[2]]);
+            surfels.push([p[0], p[1], p[2], n[0], n[1], n[2], 0.0, 0.0, 0.0, 0.0]);
         }
     }
     surfels
@@ -364,7 +365,7 @@ impl<'a> Listed<'a> {
         Ok(Self {
             commands: Commands::new(device)?,
             lists: Lists::new(device, &shader.spirv)?,
-            surfels: Buffer::host(device, count as u64 * 24, storage, host)?,
+            surfels: Buffer::host(device, count as u64 * surfel::BYTES, storage, host)?,
             links: Buffer::host(device, count as u64 * 8, read, host)?,
             device,
         })
@@ -373,7 +374,7 @@ impl<'a> Listed<'a> {
     /// The links of `surfels` along `direction`, as `[before, after]`.
     fn links(
         &mut self,
-        surfels: &[[f32; 6]],
+        surfels: &[[f32; 10]],
         direction: [f32; 3],
     ) -> Result<Vec<[u32; 2]>, String> {
         let bytes = gpu::bytes(surfels);

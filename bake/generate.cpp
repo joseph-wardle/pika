@@ -50,13 +50,9 @@ std::string lines(mx::VariableBlock const &block, std::string const &kind) {
     return text;
 }
 
-std::string vertex(mx::ShaderStage const &stage) {
-    std::string text = "// Written by bake/generate.cpp: the vertex stage for the pixel stage beside it.\n\n"
-                       "#include \"pixel.slang\"\n#include \"vertex.slang\"\n\n"
-                       "[shader(\"vertex\")]\n"
-                       "VertexData vs(uint vertex : SV_VulkanVertexID, uint slot : SV_VulkanInstanceID)\n"
-                       "{\n    Vertex p = pull(vertex, slot);\n    VertexData o;\n"
-                       "    o.SV_Position = p.position;\n";
+// What the pixel stage reads of each vertex, set from a Vertex p.
+std::string fields(mx::ShaderStage const &stage) {
+    std::string text = "    o.SV_Position = p.position;\n";
     mx::VariableBlock const &block = stage.getInputBlock(mx::HW::VERTEX_DATA);
     std::set<std::string> primvars;
     for (size_t i = 0; i < block.size(); ++i) {
@@ -95,7 +91,35 @@ std::string vertex(mx::ShaderStage const &stage) {
                                  " (UV0, the texcoord its nodes read by default, is st), and a "
                                  "mesh is drawn with one texcoord");
     }
-    return text + "    return o;\n}\n";
+    return text;
+}
+
+std::string surface(std::string const &fields) {
+    return "// Written by bake/generate.cpp: the surface as a view draws it.\n\n"
+           "#include \"frame.slang\"\n#include \"pixel.slang\"\n\n"
+           "[shader(\"vertex\")]\n"
+           "VertexData vs(uint vertex : SV_VulkanVertexID, uint slot : SV_VulkanInstanceID)\n"
+           "{\n    Vertex p = drawn(vertex, slot);\n    VertexData o;\n" +
+           fields +
+           "    return o;\n}\n\n"
+           "[shader(\"fragment\")]\n"
+           "float4 fs(VertexData v) : SV_Target\n{\n    return fragmentMain(v);\n}\n";
+}
+
+// The surface's diffuse albedo is what a unit sky adds to its emission.
+std::string capture(std::string const &fields) {
+    return "// Written by bake/generate.cpp: the surface as the bake's capture sees it, in a furnace.\n\n"
+           "#include \"furnace.slang\"\n#include \"pixel.slang\"\n\n"
+           "struct Captured\n{\n    VertexData data;\n    float3 position : SURFEL_POSITION;\n};\n\n"
+           "[shader(\"vertex\")]\n"
+           "Captured vs(uint vertex : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)\n"
+           "{\n    Vertex p = captured(vertex, instance);\n    VertexData o;\n" +
+           fields +
+           "    return Captured(o, p.world);\n}\n\n"
+           "[shader(\"fragment\")]\n"
+           "void fs(Captured c)\n{\n    sky = 1;\n    float3 lit = fragmentMain(c.data).rgb;\n"
+           "    sky = 0;\n    float3 emission = fragmentMain(c.data).rgb;\n"
+           "    append(c.position, lit - emission, emission);\n}\n";
 }
 
 class Surface : public mx::HwSurfaceNode {
@@ -174,8 +198,6 @@ class Generator : public mx::SlangShaderGenerator {
             throw std::runtime_error("the surface reads " + name +
                                      ", which Pika's view does not provide");
         }
-        emitLine("#include \"frame.slang\"", stage, false);
-        emitLineBreak(stage);
         emitLine("cbuffer " + stage.getName() + "CB", stage, false);
         emitScopeBegin(stage);
         emitVariableDeclarations(stage.getUniformBlock(mx::HW::PUBLIC_UNIFORMS),
@@ -221,11 +243,19 @@ void generate(std::string const &path, std::string const &out) {
 
     std::string pixel = "static const bool u_refractionTwoSided = false;\n" +
                         shader->getSourceCode(mx::Stage::PIXEL);
+    // A plain function, which the entries in surface.slang and capture.slang call.
+    std::string const entry = "[shader(\"fragment\")]\nfloat4 fragmentMain(VertexData _vd) : SV_Target\n";
+    size_t const at = pixel.find(entry);
+    if (at == std::string::npos || pixel.find(entry, at + 1) != std::string::npos)
+        throw std::runtime_error("the pixel stage has no single fragmentMain entry to call");
+    pixel.replace(at, entry.size(), "float4 fragmentMain(VertexData _vd)\n");
     mx::ShaderStage const &stage = shader->getStage(mx::Stage::PIXEL);
     std::string manifest = "materialx " + mx::getVersionString() + "\n" +
                            lines(stage.getUniformBlock(mx::HW::PUBLIC_UNIFORMS), "uniform");
     write(out + "/pixel.slang", pixel);
-    write(out + "/surface.slang", vertex(stage));
+    std::string const read = fields(stage);
+    write(out + "/surface.slang", surface(read));
+    write(out + "/capture.slang", capture(read));
     write(out + "/manifest", manifest);
 }
 

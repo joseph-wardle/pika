@@ -1,6 +1,6 @@
 #usda 1.0
 (
-    doc = """A clay floor meeting a clay wall under a constant dome light, the whole crease in frame with the sky around it: within occlusion's reach of the crease, each surface darkens by the share of the sky the other hides. Frame 2 draws the camera back."""
+    doc = """A clay floor meeting a clay wall under a constant dome light, the whole crease in frame with the sky around it: within occlusion's reach of the crease, each surface darkens by the share of the sky the other hides. Two specks 150 units behind the camera stretch the probe grid to cells of about 1.5 units, so the reach, which defaults to the cell, spans much of the frame. Frame 2 draws the camera back."""
     subLayers = [@settings.usda@]
     startTimeCode = 1
     endTimeCode = 2
@@ -36,6 +36,15 @@ def Mesh "wall"
     int[] faceVertexCounts = [4]
     int[] faceVertexIndices = [0, 1, 2, 3]
     point3f[] points = [(-1.6, 0, -6.4), (1.6, 0, -6.4), (1.6, 1.2, -6.4), (-1.6, 1.2, -6.4)]
+}
+
+def Mesh "specks"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3, 3]
+    int[] faceVertexIndices = [0, 1, 2, 3, 4, 5]
+    point3f[] points = [(-150, 0, 150), (-149.99, 0, 150), (-150, 0.01, 150),
+                        (150, 0, 150), (150.01, 0, 150), (150, 0.01, 150)]
 }
 
 def DomeLight "dome"

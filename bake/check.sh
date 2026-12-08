@@ -26,8 +26,12 @@ fail() {
     fail "network: generate failed"
 diff "$ROOT/bake/fixtures/network.manifest" "$OUT/network/manifest" ||
     fail "network: the manifest differs from the reference"
-grep -qx '#include "frame.slang"' "$OUT/network/pixel.slang" ||
-    fail "network: the pixel stage does not read the frame through shaders/frame.slang"
+grep -qx '#include "frame.slang"' "$OUT/network/surface.slang" ||
+    fail "network: the surface does not read the frame through shaders/frame.slang"
+grep -qx '#include "furnace.slang"' "$OUT/network/capture.slang" ||
+    fail "network: the capture does not read the furnace through shaders/furnace.slang"
+! grep -qE '#include "(frame|furnace).slang"' "$OUT/network/pixel.slang" ||
+    fail "network: the pixel stage chooses its own frame"
 ! grep -q "u_viewPosition;" "$OUT/network/pixel.slang" ||
     fail "network: the pixel stage declares the eye in the material's block"
 grep -qF "lights_at(" "$OUT/network/pixel.slang" ||
@@ -38,6 +42,9 @@ slangc "$OUT/network/surface.slang" -I "$ROOT/shaders" -target spirv -fvk-use-en
     -warnings-as-errors all -warnings-disable 31106,31107 -o "$OUT/network/surface.spv" \
     -reflection-json "$OUT/network/reflection.json" ||
     fail "network: slangc rejected the surface"
+slangc "$OUT/network/capture.slang" -I "$ROOT/shaders" -target spirv -fvk-use-entrypoint-name \
+    -warnings-as-errors all -warnings-disable 31106,31107 -o "$OUT/network/capture.spv" ||
+    fail "network: slangc rejected the capture"
 python3 -I -c 'import json, sys
 block = [p for p in json.load(open(sys.argv[1]))["parameters"] if p["name"] == "pixelCB"]
 print(json.dumps({"parameters": block}, indent=4), file=open(sys.argv[2], "w"))' \

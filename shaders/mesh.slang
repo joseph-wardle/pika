@@ -1,5 +1,5 @@
-// The prepass. The material pass redraws with depth EQUAL, so both must run the same pull() and
-// project(). slangc 2026.9 ignores `precise` and has no invariant.
+// The prepass. The material pass redraws with depth EQUAL, so both must run the same drawn().
+// slangc 2026.9 ignores `precise` and has no invariant.
 
 #include "vertex.slang"
 
@@ -14,14 +14,14 @@ struct Varyings
 float3 previous_world(uint vertex, uint slot)
 {
     float4 *m = view->previous_instances + 7 * view->visible[slot];
-    float4 p = float4(load3(view->previous_points, view->vertices[vertex].x), 1);
+    float4 p = float4(load3(view->previous_points, view->geometry.vertices[vertex].x), 1);
     return float3(dot(m[0], p), dot(m[1], p), dot(m[2], p));
 }
 
 [shader("vertex")]
 Varyings vs(uint vertex : SV_VulkanVertexID, uint slot : SV_VulkanInstanceID)
 {
-    Vertex p = pull(vertex, slot);
+    Vertex p = drawn(vertex, slot);
     Varyings o;
     o.position = p.position;
     o.normal = p.normal;

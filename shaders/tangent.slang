@@ -24,11 +24,6 @@ struct Push
 [[vk::push_constant]]
 ConstantBuffer<Push> push;
 
-float3 load3(float *values, uint i)
-{
-    return float3(values[3 * i], values[3 * i + 1], values[3 * i + 2]);
-}
-
 float3 point(uint vertex)
 {
     return load3(push.points, push.vertices[vertex].x);

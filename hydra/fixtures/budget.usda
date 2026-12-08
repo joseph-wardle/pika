@@ -6,11 +6,12 @@
 )
 
 # A budget of one byte that nothing fits. The material builds, its 8×8 texture is lowered to its
-# 4×4 floor with one warning, and the device goes on rendering. The edit disconnects the texture.
+# 4×4 floor, coarser than the bake's capture needs, with one warning, and the device goes on
+# rendering. The edit disconnects the texture.
 #
 # compiles: 1 then 1
 # bakes: 1 then 0
-# warned: none of the textures can be lowered to fit the device's memory budget, and textures still take
+# warned: 1 texture was drawn coarser than the view needs, at 4 texels a side or less, to fit the device's memory budget, and textures still take
 # budget: 1
 def Xform "world"
 {

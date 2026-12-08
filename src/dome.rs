@@ -259,14 +259,15 @@ impl Dome {
     }
 
     /// Records the irradiance pass into `cb`, outside a render pass, when the sky or what
-    /// `threshold` lifts from it has changed. No GPU work may be pending.
+    /// `threshold` lifts from it has changed, and returns whether the light did. No GPU work may
+    /// be pending.
     pub fn update(
         &mut self,
         device: &gpu::Device,
         store: &Store,
         cb: vk::CommandBuffer,
         threshold: f32,
-    ) -> Result<(Constants, Option<light::Sun>), String> {
+    ) -> Result<(Constants, Option<light::Sun>, bool), String> {
         // The frame before has run, so its upload is done.
         self.staging = None;
         let (lit, rest) = choose(store);
@@ -296,12 +297,15 @@ impl Dome {
         } else {
             [0.0; 3]
         };
+        let summed = (sky.clone(), scale);
+        let relit = self.summed.as_ref() != Some(&summed)
+            || self.lit.axes != axes
+            || self.lit.radiance != radiance;
         self.lit = Lit {
-            sky: sky.clone(),
+            sky,
             axes,
             radiance,
         };
-        let summed = (sky, scale);
         if self.summed.as_ref() != Some(&summed) {
             // A failed image isn't tried again until the sky changes.
             let (extent, texels, sun) = self.texels(&summed.0, scale).unwrap_or_else(|e| {
@@ -334,7 +338,7 @@ impl Dome {
                 illuminance: [0, 1, 2].map(|c| sun.light[c] * radiance[c]),
             })
         });
-        Ok((constants, sun))
+        Ok((constants, sun, relit))
     }
 
     /// A sky's texels. For an image, whatever `scale` takes over 1 is lifted out into the sun.

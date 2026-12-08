@@ -63,11 +63,10 @@ protected:
         // usdview sends a double, husk a float.
         VtValue sun = VtValue::Cast<float>(delegate->GetRenderSetting(_tokens->sunThreshold));
         frame.sun_threshold = sun.IsEmpty() ? 10.0f : sun.UncheckedGet<float>();
-        // 1.5 matches Karma with bounces on scenes/look/occlusion.usda, standing in for them.
+        // Below 0 is a probe cell, past which the probes' bounce takes over.
         VtValue distance =
             VtValue::Cast<float>(delegate->GetRenderSetting(_tokens->occlusionDistance));
-        frame.occlusion_distance =
-            distance.IsEmpty() ? 1.5f : std::max(distance.UncheckedGet<float>(), 0.0f);
+        frame.occlusion_distance = distance.IsEmpty() ? -1.0f : distance.UncheckedGet<float>();
         // Unsent is shown, as Storm reads it. Solaris never sends it.
         frame.dome_light_camera_visibility = delegate->GetRenderSetting<bool>(
             HdRenderSettingsTokens->domeLightCameraVisibility, true);
@@ -284,8 +283,8 @@ private:
         {"Shadow pool (MB)", _tokens->shadowPool, VtValue(256)},
         {"Sun threshold (dome light above it casts shadows, 0 for none)", _tokens->sunThreshold,
          VtValue(10.0f)},
-        {"Occlusion distance (scene units, 0 for none)", _tokens->occlusionDistance,
-         VtValue(1.5f)}};
+        {"Occlusion distance (scene units, 0 for none, below 0 for a probe cell)",
+         _tokens->occlusionDistance, VtValue(-1.0f)}};
 };
 
 } // namespace

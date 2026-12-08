@@ -3,9 +3,6 @@
 
 #include "square.slang"
 
-// src/surfel.rs NONE.
-static const uint NONE = 0xffffffff;
-
 // src/surfel.rs mirrors it.
 struct Push
 {
@@ -31,24 +28,6 @@ ConstantBuffer<Push> push;
 uint list_of(uint s)
 {
     return list_of(push.square, push.surfels[s].position);
-}
-
-// Ties fall to position, not index, so the links don't depend on the capture's order.
-bool before(uint a, uint b)
-{
-    float3 p = push.surfels[a].position;
-    float3 q = push.surfels[b].position;
-    float s = dot(p, push.square.direction);
-    float t = dot(q, push.square.direction);
-    if (s != t)
-        return s < t;
-    if (p.x != q.x)
-        return p.x < q.x;
-    if (p.y != q.y)
-        return p.y < q.y;
-    if (p.z != q.z)
-        return p.z < q.z;
-    return a < b;
 }
 
 [shader("compute")]
@@ -105,18 +84,34 @@ void fill(uint3 thread : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void link(uint3 thread : SV_DispatchThreadID)
 {
+    float3 d = push.square.direction;
     for (uint i = thread.x; i < push.count; i += push.stride)
     {
         uint s = push.first + i;
-        uint l = list_of(s);
+        float3 p = push.surfels[s].position;
+        uint l = list_of(push.square, p);
         uint2 n = uint2(NONE);
+        float3 a = 0;
+        float3 b = 0;
         for (uint k = push.starts[l]; k < push.starts[l + 1]; k++)
         {
             uint m = push.members[k];
-            if (before(m, s) && (n.x == NONE || before(n.x, m)))
-                n.x = m;
-            else if (before(s, m) && (n.y == NONE || before(m, n.y)))
+            if (m == s)
+                continue;
+            float3 q = push.surfels[m].position;
+            if (before(q, m, p, s, d))
+            {
+                if (n.x == NONE || before(a, n.x, q, m, d))
+                {
+                    n.x = m;
+                    a = q;
+                }
+            }
+            else if (n.y == NONE || before(q, m, b, n.y, d))
+            {
                 n.y = m;
+                b = q;
+            }
         }
         push.links[s] = n;
     }

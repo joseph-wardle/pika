@@ -2,22 +2,7 @@
 
 #pragma once
 
-static const uint SMOOTH = 0xffffffff;
-static const uint NONE = 0xffffffff;
-
-// A2B10G10R10_SNORM, handedness in the top two bits.
-uint pack_tangent(float4 t)
-{
-    uint3 xyz = uint3(int3(round(clamp(t.xyz, -1, 1) * 511))) & 0x3ff;
-    uint w = t.w < 0 ? 3 : 1;
-    return xyz.x | xyz.y << 10 | xyz.z << 20 | w << 30;
-}
-
-float4 unpack_tangent(uint packed)
-{
-    int3 xyz = (int3(packed) << int3(22, 12, 2)) >> 22;
-    return float4(float3(xyz) / 511, float(int(packed) >> 30));
-}
+#include "geometry.slang"
 
 static const uint DISTANT = 0;
 static const uint SPHERE = 1;
@@ -297,6 +282,24 @@ struct Slice
     uint occluded;
 };
 
+float4 unpacked(uint2 h)
+{
+    return float4(unpackHalf2x16ToFloat(h.x), unpackHalf2x16ToFloat(h.y));
+}
+
+uint2 packed(float4 v)
+{
+    return uint2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+// L1 at half precision, as V(w) = c0 + dot(c1, w).
+struct Probe
+{
+    uint2 visibility;
+    // The light bounced from the surfels, red, green and blue.
+    uint2 bounce[3];
+};
+
 // The baked probes, src/grid.rs's. No cells until a bake.
 struct Probes
 {
@@ -306,8 +309,7 @@ struct Probes
     uint3 cells;
     // Each probe's moved position, with 1 in w if valid.
     float4 *points;
-    // L1 sky visibility at half precision, as V(w) = c0 + dot(c1, w).
-    uint2 *probes;
+    Probe *probes;
 };
 
 // A pixel's slices, left by shaders/occlusion.slang for shading.
@@ -334,14 +336,7 @@ struct View
     uint pattern;
     // Scene units within which surfaces on screen block the dome's light.
     float occlusion_distance;
-    float *points;
-    float *normals;
-    float *smooth;
-    uint2 *vertices;
-    float *texcoord;
-    uint *vertex_texcoord;
-    uint *tangents;
-    float4 *instances;
+    Geometry geometry;
     float4 *previous_instances;
     float *previous_points;
     uint *owners;
