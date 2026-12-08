@@ -87,6 +87,8 @@ pub struct Surfels {
     state: State,
     /// How many the reserve holds.
     pub held: u32,
+    /// Captures recorded this session.
+    pub captured: u32,
     warned: bool,
     lists: Lists,
     propagate: gpu::Compute,
@@ -111,6 +113,7 @@ impl Surfels {
             spacing: 0.0,
             state: State::Held,
             held: 0,
+            captured: 0,
             warned: false,
             lists: Lists::new(device, lists)?,
             propagate: gpu::Compute::new(device, bounce, c"propagate", size_of::<BouncePush>())?,
@@ -239,6 +242,7 @@ impl Surfels {
                 );
             }
         }
+        self.captured += 1;
         self.state = State::Counting;
         Ok(())
     }

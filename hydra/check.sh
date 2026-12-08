@@ -236,7 +236,7 @@ DISPLAY=:$(cat "$OUT/display") "$PYTHON" "$ROOT/hydra/engine.py" "$ROOT/hydra/sc
     "$ROOT/hydra/scenes/box.usda" "$ROOT/hydra/scenes/lidless.usda" "$ROOT/hydra/scenes/partitions.usda" \
     "$ROOT/hydra/scenes/sealed.usda" "$ROOT/hydra/scenes/holed.usda" "$ROOT/hydra/scenes/glowing.usda" \
     >"$OUT/engine.log" 2>&1 ||
-    fail "the host does not see Pika's stats, a session recompiles cached shaders, a pending material is not clay or as it was, a cap change in session differs from a fresh session, a soft shadow does not accumulate, occlusion's noise does not settle, surfels are miscounted, probes see the wrong sky or leak, a sealed box lets in light, a glowing box's probes gather the wrong bounce, two sessions bake different probes, or a still bake does not run once and stop (see $OUT/engine.log)"
+    fail "the host does not see Pika's stats, a session recompiles cached shaders, a pending material is not clay or as it was, a cap change in session differs from a fresh session, a soft shadow does not accumulate, occlusion's noise does not settle, surfels are miscounted, probes see the wrong sky or leak, a sealed box lets in light, a glowing box's probes gather the wrong bounce, two sessions bake different probes, a still bake does not run once and stop, or a dome edit does not relight from the same capture (see $OUT/engine.log)"
 clean engine "$OUT/engine.log"
 [ "$(grep -c "^pika: warning: the static scene takes 4620800 surfels .*(warned once)$" "$OUT/engine.log")" = 1 ] ||
     fail "engine: the stacked floors' coarser surfels were not warned of once, with all 200 floors counted (see $OUT/engine.log)"

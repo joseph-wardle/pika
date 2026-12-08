@@ -19,7 +19,7 @@ from PySide6.QtCore import QSize
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat
 from PySide6.QtOpenGL import QOpenGLFramebufferObject
 from PySide6.QtWidgets import QApplication
-from pxr import Gf, Usd, UsdGeom, UsdImagingGL, UsdShade
+from pxr import Gf, Usd, UsdGeom, UsdImagingGL, UsdLux, UsdShade
 
 SIZE = 64
 # Seconds a material's build may take before the check gives up.
@@ -442,10 +442,14 @@ def guides(stage, params):
     params.showGuides = True
 
 
+def domed(stage, params):
+    UsdLux.DomeLight.Define(stage, "/world/sky")
+
+
 def slices(partitions, fbo):
     """A still view's bake runs once, one untimed step then the rest in slices of the still budget,
     not the moving one, and then draws nothing. A static mesh moved or the render tags changed
-    mid-bake starts it again."""
+    mid-bake starts it again from a new capture, and a dome added from the same one."""
     steps, (engine, stage, params) = bake_steps(partitions, fbo)
     counts, spent = [s for s, _ in steps], max(ms for _, ms in steps[1:])
     if counts[0] != 1 or sum(counts) != STEPS or spent > OVER * PAUSED_MS:
@@ -458,13 +462,17 @@ def slices(partitions, fbo):
         frame(engine, stage, params, fbo)
     if not engine.IsConverged() or engine.GetRenderStats()["frames"] != drawn:
         sys.exit("engine: a converged still bake drew again")
-    for name, edit in (("a static mesh moved", nudged), ("guides shown", guides)):
-        restarted, _ = bake_steps(partitions, fbo, edit)
+    edits = (("a static mesh moved", nudged, 2), ("guides shown", guides, 2),
+             ("a dome added", domed, 1))
+    for name, edit, captures in edits:
+        restarted, (engine, _, _) = bake_steps(partitions, fbo, edit)
         total = sum(s for s, _ in restarted)
-        if total <= STEPS:
-            sys.exit(f"engine: the control failed: with {name} mid-bake, it took {total} steps")
+        captured = engine.GetRenderStats()["captured"]
+        if total <= STEPS or captured != captures:
+            sys.exit(f"engine: with {name} mid-bake, the bake took {total} steps from {captured:.0f} "
+                     f"captures, not over {STEPS} from {captures}")
     print(f"engine: a still bake took 1 step then {counts[1:]}, at most {spent:.1f} GPU ms a frame, "
-          "then drew nothing")
+          "then drew nothing, and a dome added mid-bake relit it from the same capture")
 
 
 def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed,

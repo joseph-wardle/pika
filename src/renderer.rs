@@ -679,6 +679,7 @@ impl Renderer {
             drawn,
             shadow,
             surfels: self.surfels.held,
+            captured: self.surfels.captured,
             sky_visibility: self.probes.visibility,
             invalid_probes: self.probes.invalid,
             probe_moves: self.probes.moved,

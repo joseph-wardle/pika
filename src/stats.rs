@@ -93,6 +93,8 @@ pub struct Frame {
     pub shadow: shadow::Counts,
     /// Those the reserve holds.
     pub surfels: u32,
+    /// The session's surfel captures.
+    pub captured: u32,
     /// The probes' mean.
     pub sky_visibility: f32,
     pub invalid_probes: u32,
@@ -368,6 +370,7 @@ impl Frame {
         );
         pairs.push(("grid_cell".into(), f64::from(cell)));
         pairs.push(("surfels".into(), f64::from(self.surfels)));
+        pairs.push(("captured".into(), f64::from(self.captured)));
         pairs.push(("sky_visibility".into(), f64::from(self.sky_visibility)));
         pairs.push(("invalid_probes".into(), f64::from(self.invalid_probes)));
         pairs.push(("probe_moves".into(), f64::from(self.probe_moves)));
@@ -482,6 +485,7 @@ mod tests {
                 triangles: 400_000,
             },
             surfels: 3_000_000,
+            captured: 2,
             sky_visibility: 0.25,
             invalid_probes: 9,
             probe_moves: 1.5,
@@ -528,7 +532,7 @@ mod tests {
              material_bytes 0 shadow_bytes 67108864 surfel_bytes 100663296 probe_bytes 2097152 host_bytes 24145748 vram_used_bytes 2000000000 vram_budget_bytes 15000000000 \
              moved_meshes 338 moved_transforms 12 layout 0 draws 1 late 1 call 3 probe_steps 8 compiled_surfaces 0 baked_textures 2 texture_uploaded_bytes 3145728 pending_materials 1 \
              pending_textures 2 lowered_textures 3 unseen_textures 4 unestimated_textures 5 \
-             blurred_textures 6 grid_x 40 grid_y 40 grid_z 20 grid_cell 0.375 surfels 3000000 sky_visibility 0.250 \
+             blurred_textures 6 grid_x 40 grid_y 40 grid_z 20 grid_cell 0.375 surfels 3000000 captured 2 sky_visibility 0.250 \
              invalid_probes 9 probe_moves 1.500\n";
         assert_eq!(line("frame", 7, &frame(Some(29.0)).pairs()), expected);
         // A first frame has no period, so its line isn't the reference line with the period zeroed.
