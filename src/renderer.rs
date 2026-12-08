@@ -430,8 +430,12 @@ impl Renderer {
         (self.surfels).capture(&self.device, cb, geometry, addresses.as_ref(), shade)?;
         self.commands.mark("surfels")?;
         laps.lap("surfels");
-        let (dome, sun) =
+        let (dome, sun, relit) =
             (self.dome).update(&self.device, &self.store, cb, inputs.sun_threshold)?;
+        // The surfels' capture and lists hold, so only the bake starts again.
+        if relit {
+            self.probes.restart(self.grid);
+        }
         let budget = if paused { grid::PAUSED } else { grid::MOVING };
         (self.probes).bake(&self.device, cb, &mut self.surfels, &dome, budget)?;
         self.commands.mark("probes")?;
