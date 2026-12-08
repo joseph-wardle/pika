@@ -4,7 +4,6 @@
 // face.
 
 #include "square.slang"
-#include "view.slang"
 
 // src/grid.rs DIRECTIONS, each sampled both ways.
 static const uint DIRECTIONS = 64;

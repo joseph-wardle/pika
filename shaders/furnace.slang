@@ -5,7 +5,6 @@
 #pragma once
 
 #include "square.slang"
-#include "view.slang"
 
 // src/surfel.rs mirrors it.
 struct Capture

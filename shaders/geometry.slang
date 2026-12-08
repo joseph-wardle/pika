@@ -3,6 +3,7 @@
 #pragma once
 
 static const uint SMOOTH = 0xffffffff;
+// No index, as src/surfel.rs NONE is no neighbour.
 static const uint NONE = 0xffffffff;
 
 // A2B10G10R10_SNORM, handedness in the top two bits.

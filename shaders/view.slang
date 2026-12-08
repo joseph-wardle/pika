@@ -282,6 +282,16 @@ struct Slice
     uint occluded;
 };
 
+float4 unpacked(uint2 h)
+{
+    return float4(unpackHalf2x16ToFloat(h.x), unpackHalf2x16ToFloat(h.y));
+}
+
+uint2 packed(float4 v)
+{
+    return uint2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
 // L1 at half precision, as V(w) = c0 + dot(c1, w).
 struct Probe
 {

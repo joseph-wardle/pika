@@ -143,7 +143,7 @@ typedef struct pika_frame {
     // pika:shadowPool, in MB of quarter-MB pages. 0 is an error.
     uint32_t shadow_pool;
     float sun_threshold;
-    // pika:occlusionDistance, in scene units. 0 is none.
+    // pika:occlusionDistance, in scene units. 0 is none, below 0 a probe cell.
     float occlusion_distance;
     // Hydra's domeLightCameraVisibility.
     bool dome_light_camera_visibility;

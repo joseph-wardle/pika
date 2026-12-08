@@ -3,7 +3,6 @@
 // the last.
 
 #include "square.slang"
-#include "view.slang"
 
 // src/surfel.rs mirrors it.
 struct Push

@@ -3,9 +3,6 @@
 
 #include "square.slang"
 
-// src/surfel.rs NONE.
-static const uint NONE = 0xffffffff;
-
 // src/surfel.rs mirrors it.
 struct Push
 {

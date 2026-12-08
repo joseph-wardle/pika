@@ -87,7 +87,7 @@ pub struct Frame<'a> {
     /// `pika:sunThreshold`, or 0 for no sun.
     pub sun_threshold: f32,
     /// `pika:occlusionDistance`: scene units within which surfaces on screen block the dome's
-    /// light, or 0 for none.
+    /// light and the probes' bounce, 0 for none, or below 0 for a probe cell, none before a grid.
     pub occlusion_distance: f32,
     /// Hydra's `domeLightCameraVisibility`: whether the lit dome's sky is drawn behind the scene.
     pub dome_light_camera_visibility: bool,
@@ -477,6 +477,11 @@ impl Renderer {
                 Some(slot.insert(View::new(&self.device, g, capacity)?))
             }
         };
+        // Past a cell the probes see what occlusion would.
+        let reach = match (inputs.occlusion_distance, self.grid) {
+            (d, _) if d >= 0.0 => d,
+            (_, grid) => grid.map_or(0.0, |g| g.cell),
+        };
         if let (Some(geometry), Some(view)) = (&addresses, view.as_deref_mut()) {
             let shadows = self.shadows.table();
             view.begin(
@@ -489,7 +494,7 @@ impl Renderer {
                 &tiles,
                 [w, h],
                 self.film.pattern(),
-                inputs.occlusion_distance,
+                reach,
                 shadows,
                 target.depth_copy.address,
                 target.occlusion.address,
