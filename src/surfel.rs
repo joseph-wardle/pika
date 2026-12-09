@@ -15,9 +15,9 @@ use crate::shade::Shade;
 
 /// Must match `Surfel` in `shaders/square.slang`.
 pub const BYTES: u64 = 40;
-/// `Irradiance` in `shaders/square.slang`.
+/// `Irradiance` and `Unbounced` in `shaders/square.slang`.
 const LIGHT: u64 = 16;
-/// 160 MB, and twice 64 MB of light.
+/// 160 MB, and three times 64 MB of light.
 pub const RESERVE: u32 = 1 << 22;
 /// Surfels across a probe cell, a hypothesis to measure on ALab.
 const PER_CELL: f32 = 4.0;
@@ -57,6 +57,14 @@ struct BouncePush {
     links: vk::DeviceAddress,
     from: vk::DeviceAddress,
     into: vk::DeviceAddress,
+    unbounced: vk::DeviceAddress,
+}
+
+/// The surfels' light after a step, for the probes.
+#[derive(Clone, Copy, Default)]
+pub struct Lit {
+    pub gathered: vk::DeviceAddress,
+    pub unbounced: vk::DeviceAddress,
 }
 
 #[derive(PartialEq)]
@@ -74,6 +82,8 @@ pub struct Surfels {
     reserve: Option<Buffer>,
     /// Two copies, each step reading one and writing the other, allocated with the reserve.
     light: Option<[Buffer; 2]>,
+    /// Allocated with the reserve.
+    unbounced: Option<Buffer>,
     /// The dome a step's light reads past the last surfel, written by the host.
     dome: Buffer,
     /// The static meshes' draws, written by the host.
@@ -91,6 +101,7 @@ pub struct Surfels {
     pub captured: u32,
     warned: bool,
     lists: Lists,
+    unlit: gpu::Compute,
     propagate: gpu::Compute,
 }
 
@@ -104,6 +115,7 @@ impl Surfels {
             device: device.raw.clone(),
             reserve: None,
             light: None,
+            unbounced: None,
             dome: Buffer::host(device, size_of::<dome::Constants>() as u64, storage, host)?,
             records: None,
             captures: Buffer::host(device, captures, storage, host)?,
@@ -116,6 +128,7 @@ impl Surfels {
             captured: 0,
             warned: false,
             lists: Lists::new(device, lists)?,
+            unlit: gpu::Compute::new(device, bounce, c"unlit", size_of::<BouncePush>())?,
             propagate: gpu::Compute::new(device, bounce, c"propagate", size_of::<BouncePush>())?,
         })
     }
@@ -176,9 +189,9 @@ impl Surfels {
         let reserve = match &mut self.reserve {
             Some(b) => b,
             slot => {
-                let cleared = storage | vk::BufferUsageFlags::TRANSFER_DST;
-                let light = || Buffer::device_local(device, RESERVE as u64 * LIGHT, cleared);
+                let light = || Buffer::device_local(device, RESERVE as u64 * LIGHT, storage);
                 self.light = Some([light()?, light()?]);
+                self.unbounced = Some(light()?);
                 slot.insert(Buffer::device_local(
                     device,
                     RESERVE as u64 * BYTES,
@@ -304,15 +317,30 @@ impl Surfels {
         self.lists.record(device, cb, surfels, self.held, &along)
     }
 
-    /// Records the light the first step reads cleared, before a bake. The caller orders reads
-    /// after.
+    /// Records the light the first step reads cleared, and the unbounced light set to the
+    /// emission, before a bake. The caller orders reads after.
     pub fn unlit(&self, cb: vk::CommandBuffer) {
-        let (Some([first, _]), 1..) = (&self.light, self.held) else {
+        let (Some(reserve), Some([gathered, _]), Some(unbounced)) =
+            (&self.reserve, &self.light, &self.unbounced)
+        else {
             return;
         };
-        let size = u64::from(self.held) * LIGHT;
-        // SAFETY: recording outside a render pass, into this device's buffer, which holds `held`.
-        unsafe { self.device.cmd_fill_buffer(cb, first.raw, 0, size, 0) };
+        let push = |first, count, stride| BouncePush {
+            direction: [0.0; 3],
+            sample: 0,
+            first,
+            count,
+            stride,
+            spacing: self.spacing,
+            dome: 0,
+            surfels: reserve.address,
+            links: 0,
+            from: 0,
+            into: gathered.address,
+            unbounced: unbounced.address,
+        };
+        let surfels = 0..self.held;
+        self.unlit.record(cb, &[surfels], push);
     }
 
     /// Links `listed`, then records the light's `sample`th step along it, from 1 after `unlit`,
@@ -324,9 +352,11 @@ impl Surfels {
         listed: &Listed,
         sample: u32,
         dome: &dome::Constants,
-    ) -> vk::DeviceAddress {
-        let (Some(light), Some(links)) = (&self.light, self.lists.links()) else {
-            return 0;
+    ) -> Lit {
+        let (Some(light), Some(unbounced), Some(links)) =
+            (&self.light, &self.unbounced, self.lists.links())
+        else {
+            return Lit::default();
         };
         let bytes = gpu::bytes(std::slice::from_ref(dome));
         self.dome.bytes()[..bytes.len()].copy_from_slice(bytes);
@@ -344,19 +374,23 @@ impl Surfels {
             links: links.address,
             from: from.address,
             into: into.address,
+            unbounced: unbounced.address,
         };
         self.lists.link(cb, listed);
         barrier(&self.device, cb);
         let surfels = 0..listed.held;
         self.propagate.record(cb, &[surfels], push);
-        into.address
+        Lit {
+            gathered: into.address,
+            unbounced: unbounced.address,
+        }
     }
 
     pub fn memory(&self) -> gpu::Memory {
         let mut memory = self.count.memory();
         memory += self.dome.memory();
         memory += self.lists.memory();
-        let light = self.light.iter().flatten();
+        let light = self.light.iter().flatten().chain(&self.unbounced);
         for b in self.reserve.iter().chain(&self.records).chain(light) {
             memory += b.memory();
         }

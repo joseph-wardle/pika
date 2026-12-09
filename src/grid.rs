@@ -11,7 +11,7 @@ use crate::draw;
 use crate::gpu::{self, Buffer};
 use crate::link::Links;
 use crate::store::{Instancer, Instancing, Store};
-use crate::surfel::{self, Listed, Square, Surfels};
+use crate::surfel::{self, Listed, Lit, Square, Surfels};
 
 /// At 32 bytes each, 2 MB.
 const PROBES: u64 = 1 << 16;
@@ -135,7 +135,8 @@ struct Push {
     points: vk::DeviceAddress,
     sums: vk::DeviceAddress,
     probes: vk::DeviceAddress,
-    light: vk::DeviceAddress,
+    gathered: vk::DeviceAddress,
+    unbounced: vk::DeviceAddress,
 }
 
 /// Must match `Probes` in `shaders/view.slang`.
@@ -340,7 +341,8 @@ impl Probes {
         surfel::barrier(d, cb);
         for step in first..last {
             if step == DIRECTIONS {
-                let push = |first, count, stride| self.push(None, 0, first, count, stride);
+                let push =
+                    |first, count, stride| self.push(None, Lit::default(), first, count, stride);
                 self.moves.record(cb, std::slice::from_ref(&probes), push);
                 surfel::barrier(d, cb);
             }
@@ -362,7 +364,7 @@ impl Probes {
             self.state = State::Baking(last);
             return Ok(());
         }
-        let push = |first, count, stride| self.push(None, 0, first, count, stride);
+        let push = |first, count, stride| self.push(None, Lit::default(), first, count, stride);
         self.store.record(cb, &[probes], push);
         let summed = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -491,7 +493,7 @@ impl Probes {
     fn push(
         &self,
         listed: Option<&Listed>,
-        light: vk::DeviceAddress,
+        light: Lit,
         first: u32,
         count: u32,
         stride: u32,
@@ -509,7 +511,8 @@ impl Probes {
             points: self.next.points.address,
             sums: self.sums.address,
             probes: self.next.probes.address,
-            light,
+            gathered: light.gathered,
+            unbounced: light.unbounced,
         }
     }
 }

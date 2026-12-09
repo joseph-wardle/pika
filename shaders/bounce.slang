@@ -22,6 +22,7 @@ struct Push
     // The step before's light, read, and this step's, written, so the order doesn't matter.
     Irradiance *from;
     Irradiance *into;
+    Unbounced *unbounced;
 };
 
 [[vk::push_constant]]
@@ -52,7 +53,21 @@ float3 arriving(Surfel f, uint2 links, uint way, float3 toward)
     }
     if (m == NONE)
         return sky(toward);
-    return leaving(push.surfels[m], push.from[m], -toward);
+    return leaving(push.surfels[m], push.unbounced[m], push.from[m], -toward);
+}
+
+// Before a bake: nothing gathered, and each side's emission, which lamps add to.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unlit(uint3 thread : SV_DispatchThreadID)
+{
+    for (uint i = thread.x; i < push.count; i += push.stride)
+    {
+        uint s = push.first + i;
+        uint2 e = push.surfels[s].emission;
+        push.unbounced[s] = { e, e };
+        push.into[s] = {};
+    }
 }
 
 // Samples weigh 1/k down to a floor of 1/8, so the light gathered before its sources were lit
