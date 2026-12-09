@@ -158,15 +158,15 @@ struct Lights
     uint end_slot;
 
     [mutating]
-    bool next(out uint light_index)
+    bool next(out Light light)
     {
         while (next_slot < end_slot)
         {
-            light_index = view->tile_lights[next_slot++];
-            if (lit_by(view->lights[light_index], P, link))
+            light = view->lights[view->tile_lights[next_slot++]];
+            if (lit_by(light, P, link))
                 return true;
         }
-        light_index = 0;
+        light = {};
         return false;
     }
 }
@@ -193,9 +193,8 @@ Lights lights_at(float3 P, int link)
     return lights;
 }
 
-Incident incident_light(uint light_index, float3 P, float3 N)
+Incident incident_light(Light light, float3 P, float3 N)
 {
-    Light light = view->lights[light_index];
     Incident incident;
     if (light.shape == DISTANT)
     {
@@ -370,9 +369,8 @@ float3 across_light(Light light, Shadow *s, float3 P, float3 q, float w, float2 
     }
 }
 
-float visibility(uint light_index, float3 P)
+float visibility(Light light, float3 P)
 {
-    Light light = view->lights[light_index];
     if (light.shadow == NO_SHADOW)
         return 1.0;
     Shadow *s = view->shadows + light.shadow;

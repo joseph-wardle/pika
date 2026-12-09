@@ -40,9 +40,9 @@ struct Incident
 struct Lights
 {
     [mutating]
-    bool next(out uint light_index)
+    bool next(out Light light)
     {
-        light_index = 0;
+        light = {};
         return false;
     }
 }
@@ -52,12 +52,12 @@ Lights lights_at(float3 P, int link)
     return Lights();
 }
 
-Incident incident_light(uint light_index, float3 P, float3 N)
+Incident incident_light(Light light, float3 P, float3 N)
 {
     return Incident();
 }
 
-float visibility(uint light_index, float3 P)
+float visibility(Light light, float3 P)
 {
     return 0;
 }

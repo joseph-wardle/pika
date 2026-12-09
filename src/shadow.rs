@@ -188,6 +188,15 @@ impl Maps {
     }
 }
 
+/// What the passes after the mark need of `start`'s frame.
+struct Pass {
+    shadows: u32,
+    pool_pages: u32,
+    faces: u32,
+    moved: Vec<u32>,
+    remembered: u32,
+}
+
 /// A shadow as last recorded, keyed by its light's id.
 #[derive(Clone, Copy)]
 struct Held {
@@ -513,12 +522,30 @@ impl Shadows {
         camera: &View,
         moved: Option<&[u32]>,
     ) -> Result<(), String> {
-        self.recorded = false;
-        let (Some(pool), Some(maps)) = (&self.pool, &self.maps) else {
+        let Some(pass) = self.start(commands, geometry, camera, moved) else {
             return Self::skip(commands);
         };
+        let [w, h] = self.extent;
+        let pixels = 0..w * h;
+        self.mark.record(commands.buffer(), &[pixels], self.push());
+        self.draw_pages(commands, geometry, &pass)
+    }
+
+    /// Uploads this frame's shadows and clears what the mark writes, or is `None` with nothing to
+    /// draw.
+    fn start(
+        &mut self,
+        commands: &mut Commands,
+        geometry: &Addresses,
+        camera: &View,
+        moved: Option<&[u32]>,
+    ) -> Option<Pass> {
+        self.recorded = false;
+        let (Some(pool), Some(maps)) = (&self.pool, &self.maps) else {
+            return None;
+        };
         if self.fitted.is_empty() || geometry.count == 0 {
-            return Self::skip(commands);
+            return None;
         }
         self.recorded = true;
         let cb = commands.buffer();
@@ -610,13 +637,40 @@ impl Shadows {
                 vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
         barrier(d, cb, written);
-        let push = |first, count, stride| Push {
-            constants: self.constants.address,
+        Some(Pass {
+            shadows: shadows.len() as u32,
+            pool_pages: pool.pages,
+            faces,
+            moved: moved.to_vec(),
+            remembered: if fresh {
+                geometry.instance_count
+            } else {
+                moving.len() as u32
+            },
+        })
+    }
+
+    fn push(&self) -> impl Fn(u32, u32, u32) -> Push + Copy {
+        let constants = self.constants.address;
+        move |first, count, stride| Push {
+            constants,
             first,
             count,
             stride,
             pad: 0,
-        };
+        }
+    }
+
+    /// Gives the marked tiles pages and draws them, after the mark.
+    fn draw_pages(
+        &self,
+        commands: &mut Commands,
+        geometry: &Addresses,
+        pass: &Pass,
+    ) -> Result<(), String> {
+        let cb = commands.buffer();
+        let d = &self.device;
+        let push = self.push();
         let computed = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -624,21 +678,14 @@ impl Shadows {
             .dst_access_mask(
                 vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
-        let [w, h] = self.extent;
-        let pixels = 0..w * h;
-        let entries = 0..shadows.len() as u32 * LEVELS * TILES * TILES;
-        let pool_pages = 0..pool.pages;
-        let texels = 0..pool.pages * PAGE * PAGE;
-        let casting = 0..geometry.instance_count * LEVELS * shadows.len() as u32;
-        let walks = 0..walk_bound(moved, faces).min(WALKS.into()) as u32 * 64;
-        let entries_moved = 0..moved.len() as u32 * LEVELS * shadows.len() as u32;
-        let remembered = 0..if fresh {
-            geometry.instance_count
-        } else {
-            moving.len() as u32
-        };
+        let entries = 0..pass.shadows * LEVELS * TILES * TILES;
+        let pool_pages = 0..pass.pool_pages;
+        let texels = 0..pass.pool_pages * PAGE * PAGE;
+        let casting = 0..geometry.instance_count * LEVELS * pass.shadows;
+        let walks = 0..walk_bound(&pass.moved, pass.faces).min(WALKS.into()) as u32 * 64;
+        let entries_moved = 0..pass.moved.len() as u32 * LEVELS * pass.shadows;
+        let remembered = 0..pass.remembered;
         let thread = 0..1;
-        self.mark.record(cb, &[pixels], push);
         barrier(d, cb, computed);
         self.count.record(cb, std::slice::from_ref(&entries), push);
         barrier(d, cb, computed);

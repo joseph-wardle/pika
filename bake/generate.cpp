@@ -145,12 +145,12 @@ class Surface : public mx::HwSurfaceNode {
         std::string const &vd = stage.getInputBlock(mx::HW::VERTEX_DATA).getInstance();
         g.emitLine("load_surface(P)", stage);
         g.emitLine("Lights lights = lights_at(P, " + vd + ".link)", stage);
-        g.emitLine("uint light_index", stage);
-        g.emitLine("while (lights.next(light_index))", stage, false);
+        g.emitLine("Light light", stage);
+        g.emitLine("while (lights.next(light))", stage, false);
         g.emitScopeBegin(stage);
-        g.emitLine("Incident incident = incident_light(light_index, P, N)", stage);
+        g.emitLine("Incident incident = incident_light(light, P, N)", stage);
         g.emitLine("L = incident.direction", stage);
-        g.emitLine("occlusion = visibility(light_index, P)", stage);
+        g.emitLine("occlusion = visibility(light, P)", stage);
         if (bsdf->hasClassification(mx::ShaderNode::Classification::BSDF_R)) {
             g.emitLine("ClosureData closureData = makeClosureData(CLOSURE_TYPE_REFLECTION, L, V, "
                        "N, P, occlusion)",
