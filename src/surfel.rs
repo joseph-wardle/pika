@@ -10,8 +10,10 @@ use crate::dome;
 use crate::geometry::{self, Addresses, Geometry};
 use crate::gpu::{self, Buffer};
 use crate::grid::Grid;
+use crate::light::{self, Caster, Light};
 use crate::need::Footprint;
 use crate::shade::Shade;
+use crate::shadow::{Eye, Shadows};
 
 /// Must match `Surfel` in `shaders/square.slang`.
 pub const BYTES: u64 = 40;
@@ -25,6 +27,8 @@ const PER_CELL: f32 = 4.0;
 const SIDE: u32 = 4096;
 /// A coarsened capture's room for rasterising a little unevenly.
 const MARGIN: f32 = 1.05;
+/// The lamps' shadow pool in MB, a hypothesis to measure on ALab.
+const SHADOW_POOL: u32 = 32;
 
 /// Must match `Capture` in `shaders/furnace.slang`.
 #[repr(C)]
@@ -58,6 +62,16 @@ struct BouncePush {
     from: vk::DeviceAddress,
     into: vk::DeviceAddress,
     unbounced: vk::DeviceAddress,
+    lamp: vk::DeviceAddress,
+    shadows: vk::DeviceAddress,
+}
+
+/// The lamps a bake lights the surfels with, a lamp a step, and what casts their shadows.
+pub struct Lamps<'a> {
+    pub lights: &'a [Light],
+    pub casters: &'a [Caster],
+    pub geometry: &'a Geometry,
+    pub addresses: Option<&'a Addresses>,
 }
 
 /// The surfels' light after a step, for the probes.
@@ -86,6 +100,10 @@ pub struct Surfels {
     unbounced: Option<Buffer>,
     /// The dome a step's light reads past the last surfel, written by the host.
     dome: Buffer,
+    /// The lamp a step lights with, written by the host.
+    lamp: Buffer,
+    /// Fitted to the grid, not the camera, a lamp at a time.
+    shadows: Shadows,
     /// The static meshes' draws, written by the host.
     records: Option<Buffer>,
     /// One `Capture` an axis, written by the host.
@@ -102,11 +120,17 @@ pub struct Surfels {
     warned: bool,
     lists: Lists,
     unlit: gpu::Compute,
+    lit: gpu::Compute,
     propagate: gpu::Compute,
 }
 
 impl Surfels {
-    pub fn new(device: &gpu::Device, lists: &[u32], bounce: &[u32]) -> Result<Self, String> {
+    pub fn new(
+        device: &gpu::Device,
+        lists: &[u32],
+        bounce: &[u32],
+        shadow: &[u32],
+    ) -> Result<Self, String> {
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let storage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -117,6 +141,8 @@ impl Surfels {
             light: None,
             unbounced: None,
             dome: Buffer::host(device, size_of::<dome::Constants>() as u64, storage, host)?,
+            lamp: Buffer::host(device, size_of::<Light>() as u64, storage, host)?,
+            shadows: Shadows::new(device, shadow, "the surfels' shadow pool")?,
             records: None,
             captures: Buffer::host(device, captures, storage, host)?,
             count: Buffer::host(device, 4, storage, host)?,
@@ -129,6 +155,7 @@ impl Surfels {
             warned: false,
             lists: Lists::new(device, lists)?,
             unlit: gpu::Compute::new(device, bounce, c"unlit", size_of::<BouncePush>())?,
+            lit: gpu::Compute::new(device, bounce, c"lit", size_of::<BouncePush>())?,
             propagate: gpu::Compute::new(device, bounce, c"propagate", size_of::<BouncePush>())?,
         })
     }
@@ -274,6 +301,7 @@ impl Surfels {
     /// Reads a capture's count after the frame's wait. One past the reserve is captured again
     /// coarser, which leaves the surfels unsettled.
     pub fn read(&mut self) {
+        self.shadows.counts();
         if self.state != State::Counting {
             return;
         }
@@ -338,9 +366,81 @@ impl Surfels {
             from: 0,
             into: gathered.address,
             unbounced: unbounced.address,
+            lamp: 0,
+            shadows: 0,
         };
         let surfels = 0..self.held;
         self.unlit.record(cb, &[surfels], push);
+    }
+
+    /// Records lamp `k`'s light added to the unbounced light, after `unlit`, outside a render
+    /// pass: its shadows drawn for the surfels it reaches, then each side facing it lit. The
+    /// caller orders `unlit` before and reads after. No GPU work may be pending.
+    pub fn light(
+        &mut self,
+        device: &gpu::Device,
+        cb: vk::CommandBuffer,
+        lamps: &Lamps,
+        k: usize,
+    ) -> Result<(), String> {
+        let (Some(reserve), Some(unbounced), Some(addresses), Some(grid)) =
+            (&self.reserve, &self.unbounced, lamps.addresses, self.grid)
+        else {
+            return Ok(());
+        };
+        let mut lamp = [Light {
+            shadow: light::NO_SHADOW,
+            ..lamps.lights[k]
+        }];
+        let casters: Vec<_> = (lamps.casters.iter())
+            .filter(|c| c.light == k)
+            .map(|c| Caster {
+                id: c.id,
+                light: 0,
+                link: c.link,
+            })
+            .collect();
+        let [low, high] = reach(grid);
+        let eye = Eye {
+            centre: std::array::from_fn(|a| f64::from(low[a] + high[a]) / 2.0),
+            pixel: f64::from(self.spacing),
+            near: 1.0,
+        };
+        self.shadows.reserve(device, SHADOW_POOL)?;
+        (self.shadows).fit_to(device, lamps.geometry, addresses, &eye, &mut lamp, &casters)?;
+        let held = self.held;
+        let drawn = (self.shadows).record_surfels(
+            cb,
+            addresses,
+            reserve.address,
+            held,
+            self.lamp.address,
+        )?;
+        if !drawn {
+            lamp[0].shadow = light::NO_SHADOW;
+        }
+        let bytes = gpu::bytes(&lamp);
+        self.lamp.bytes()[..bytes.len()].copy_from_slice(bytes);
+        barrier(&self.device, cb);
+        let push = |first, count, stride| BouncePush {
+            direction: [0.0; 3],
+            sample: 0,
+            first,
+            count,
+            stride,
+            spacing: self.spacing,
+            dome: 0,
+            surfels: reserve.address,
+            links: 0,
+            from: 0,
+            into: 0,
+            unbounced: unbounced.address,
+            lamp: self.lamp.address,
+            shadows: self.shadows.table(),
+        };
+        let surfels = 0..held;
+        self.lit.record(cb, &[surfels], push);
+        Ok(())
     }
 
     /// Links `listed`, then records the light's `sample`th step along it, from 1 after `unlit`,
@@ -375,6 +475,8 @@ impl Surfels {
             from: from.address,
             into: into.address,
             unbounced: unbounced.address,
+            lamp: 0,
+            shadows: 0,
         };
         self.lists.link(cb, listed);
         barrier(&self.device, cb);
@@ -389,6 +491,8 @@ impl Surfels {
     pub fn memory(&self) -> gpu::Memory {
         let mut memory = self.count.memory();
         memory += self.dome.memory();
+        memory += self.lamp.memory();
+        memory += self.shadows.memory();
         memory += self.lists.memory();
         let light = self.light.iter().flatten().chain(&self.unbounced);
         for b in self.reserve.iter().chain(&self.records).chain(light) {
@@ -653,11 +757,14 @@ fn square(along: &Along) -> Square {
     }
 }
 
-/// Orders compute and transfer writes before compute reads and writes, outside a render pass.
+/// Orders compute, fragment and transfer writes before compute reads and writes, outside a
+/// render pass.
 pub fn barrier(device: &ash::Device, cb: vk::CommandBuffer) {
     let written = [vk::MemoryBarrier2::default()
         .src_stage_mask(
-            vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::PipelineStageFlags2::ALL_TRANSFER
+                | vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER,
         )
         .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_STORAGE_WRITE)
         .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)

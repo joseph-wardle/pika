@@ -2,6 +2,7 @@
 // carries it: each side of a surfel gathers from its neighbour that way, or the sharp sky past
 // the last.
 
+#include "light.slang"
 #include "square.slang"
 
 // src/surfel.rs mirrors it.
@@ -23,12 +24,14 @@ struct Push
     Irradiance *from;
     Irradiance *into;
     Unbounced *unbounced;
+    Light *lamp;
+    Shadow *shadows;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<Push> push;
 
-// Along `toward`, past every surfel. The lifted sun waits for lamps to light surfels.
+// Along `toward`, past every surfel.
 float3 sky(float3 toward)
 {
     Dome dome = *push.dome;
@@ -67,6 +70,40 @@ void unlit(uint3 thread : SV_DispatchThreadID)
         uint2 e = push.surfels[s].emission;
         push.unbounced[s] = { e, e };
         push.into[s] = {};
+    }
+}
+
+// The lamp's light, through one lookup from its centre, added to the side facing it. Light links
+// wait for the surfels' meshes.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lit(uint3 thread : SV_DispatchThreadID)
+{
+    Light lamp = *push.lamp;
+    for (uint i = thread.x; i < push.count; i += push.stride)
+    {
+        uint s = push.first + i;
+        Surfel f = push.surfels[s];
+        if (!lit_by(lamp, f.position, 0xffffffff))
+            continue;
+        Incident e = incident_light(lamp, f.position, f.normal);
+        float c = dot(f.normal, e.direction);
+        float seen = 1;
+        if (lamp.shadow != NO_SHADOW)
+        {
+            Shadow *h = push.shadows + lamp.shadow;
+            float3 n = c >= 0 ? f.normal : -f.normal;
+            float3 nq = float3(dot(h->light_space[0].xyz, n), dot(h->light_space[1].xyz, n),
+                               dot(h->light_space[2].xyz, n));
+            seen = hard(h, to_light(h, f.position), nq, 1);
+        }
+        float3 added = unpacked(f.albedo).rgb * e.illuminance * abs(c) * seen / 3.1415927;
+        Unbounced u = push.unbounced[s];
+        if (c >= 0)
+            u.front = packed(unpacked(u.front) + float4(added, 0));
+        else
+            u.back = packed(unpacked(u.back) + float4(added, 0));
+        push.unbounced[s] = u;
     }
 }
 

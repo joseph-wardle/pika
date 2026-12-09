@@ -11,7 +11,7 @@ use crate::draw;
 use crate::gpu::{self, Buffer};
 use crate::link::Links;
 use crate::store::{Instancer, Instancing, Store};
-use crate::surfel::{self, Listed, Lit, Square, Surfels};
+use crate::surfel::{self, Lamps, Listed, Lit, Square, Surfels};
 
 /// At 32 bytes each, 2 MB.
 const PROBES: u64 = 1 << 16;
@@ -199,6 +199,8 @@ fn summed(read: &[u8], grid: Grid) -> impl Iterator<Item = Summed> + '_ {
 #[derive(PartialEq)]
 enum State {
     Due,
+    /// Lighting the surfels with this lamp next.
+    Lighting(usize),
     /// Recorded up to this step, in frames so far.
     Baking(u32),
     /// Recorded, with the sums still to read.
@@ -307,13 +309,15 @@ impl Probes {
         self.state == State::Baked
     }
 
-    /// Records the next slice of the bake under `dome`, outside a render pass: steps of about
-    /// `budget` in all, at the last time measured, and at least one.
+    /// Records the next slice of the bake under `dome`, outside a render pass: a lamp lighting
+    /// the surfels, alone in its frame, or steps of about `budget` in all, at the last time
+    /// measured, and at least one. No GPU work may be pending.
     pub fn bake(
         &mut self,
         device: &gpu::Device,
         cb: vk::CommandBuffer,
         surfels: &mut Surfels,
+        lamps: &Lamps,
         dome: &dome::Constants,
         budget: Duration,
     ) -> Result<(), String> {
@@ -321,14 +325,22 @@ impl Probes {
         let Some(grid) = self.grid else {
             return Ok(());
         };
-        let first = match self.state {
-            State::Due if surfels.settled() => {
-                self.start(cb, grid);
-                surfels.unlit(cb);
-                0
+        if self.state == State::Due && surfels.settled() {
+            self.start(cb, grid);
+            surfels.unlit(cb);
+            self.state = State::Lighting(0);
+        }
+        if let State::Lighting(lamp) = self.state {
+            if lamp < lamps.lights.len() {
+                surfel::barrier(&self.device, cb);
+                surfels.light(device, cb, lamps, lamp)?;
+                self.state = State::Lighting(lamp + 1);
+                return Ok(());
             }
-            State::Baking(step) => step,
-            _ => return Ok(()),
+            self.state = State::Baking(0);
+        }
+        let State::Baking(first) = self.state else {
+            return Ok(());
         };
         let steps = self
             .per_step

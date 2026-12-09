@@ -1,11 +1,14 @@
 // Virtual shadow pages, redrawn only when their light or a caster over them changes.
 
-#include "view.slang"
+#include "square.slang"
 
 // src/shadow.rs mirrors it.
 struct Constants
 {
     View *camera;
+    // Or the surfels the lamp lights.
+    Surfel *surfels;
+    Light *lamp;
     float *points;
     uint2 *vertices;
     float4 *instances;
@@ -159,6 +162,22 @@ void mark_faces(uint j, float3 q, uint i)
     }
 }
 
+// The tiles P reads, a texel being `w` times the shadow's pixel wide.
+void mark_at(Light light, float3 P, float w)
+{
+    uint j = light.shadow;
+    Shadow *s = push.constants->shadows + j;
+    float3 q = to_light(s, P);
+    if (!distant(s))
+    {
+        mark_faces(j, q, lod_at(s, on_face(face_of(q), q).z, w));
+        return;
+    }
+    uint i = level_at(s, q, w);
+    if (!mark_around(j, q.xy, i) && i + 1 < s->levels)
+        mark_around(j, q.xy, i + 1);
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void mark(uint3 thread : SV_DispatchThreadID)
@@ -179,20 +198,23 @@ void mark(uint3 thread : SV_DispatchThreadID)
         {
             Light light = v->lights[v->tile_lights[slot]];
             // Light links are the mesh's, which the depth does not keep.
-            if (light.shadow == NO_SHADOW || !lit_by(light, P, 0xffffffff))
-                continue;
-            uint j = light.shadow;
-            Shadow *s = p->shadows + j;
-            float3 q = to_light(s, P);
-            if (!distant(s))
-            {
-                mark_faces(j, q, lod_at(s, on_face(face_of(q), q).z, w));
-                continue;
-            }
-            uint i = level_at(s, q, w);
-            if (!mark_around(j, q.xy, i) && i + 1 < s->levels)
-                mark_around(j, q.xy, i + 1);
+            if (light.shadow != NO_SHADOW && lit_by(light, P, 0xffffffff))
+                mark_at(light, P, w);
         }
+    }
+}
+
+// The shadow's pixel is the surfels' spacing, so each reads a texel no wider.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void mark_surfels(uint3 thread : SV_DispatchThreadID)
+{
+    Light lamp = *push.constants->lamp;
+    for (uint k = thread.x; k < push.count; k += push.stride)
+    {
+        float3 P = push.constants->surfels[k].position;
+        if (lit_by(lamp, P, 0xffffffff))
+            mark_at(lamp, P, 1);
     }
 }
 

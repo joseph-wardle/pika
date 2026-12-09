@@ -24,7 +24,7 @@ use crate::shader;
 use crate::shadow::Shadows;
 use crate::stats::{self, Stats};
 use crate::store::{Moved, Store};
-use crate::surfel::Surfels;
+use crate::surfel::{Lamps, Surfels};
 use crate::target::Target;
 use crate::transform::Camera;
 use crate::view::View;
@@ -306,13 +306,13 @@ impl Renderer {
             view: None,
             raster: Raster::new(&device, &mesh.spirv)?,
             shade: Shade::new(&device, bake.clone())?,
-            shadows: Shadows::new(&device, &shadow.spirv)?,
+            shadows: Shadows::new(&device, &shadow.spirv, "pika:shadowPool")?,
             cull: Cull::new(&device, &cull.spirv)?,
             dome: Dome::new(&device, &dome.spirv, &sky.spirv, bake)?,
             film: Film::new(&device, &film.spirv)?,
             occlusion: Occlusion::new(&device, &occlusion.spirv)?,
             probes: Probes::new(&device, &probe.spirv)?,
-            surfels: Surfels::new(&device, &lists.spirv, &bounce.spirv)?,
+            surfels: Surfels::new(&device, &lists.spirv, &bounce.spirv, &shadow.spirv)?,
             geometry: Geometry::new(&device, &subdiv.spirv, &smooth.spirv, &tangent.spirv)?,
             grid: None,
             grid_tags: Vec::new(),
@@ -436,8 +436,17 @@ impl Renderer {
         if relit {
             self.probes.restart(self.grid);
         }
+        let (mut lights, casters) = light::gather(&self.store, sun);
+        laps.lap("lights");
         let budget = if paused { grid::PAUSED } else { grid::MOVING };
-        (self.probes).bake(&self.device, cb, &mut self.surfels, &dome, budget)?;
+        let lamps = Lamps {
+            lights: &lights,
+            casters: &casters,
+            geometry: &self.geometry,
+            addresses: addresses.as_ref(),
+        };
+        let surfels = &mut self.surfels;
+        (self.probes).bake(&self.device, cb, surfels, &lamps, &dome, budget)?;
         self.commands.mark("probes")?;
         laps.lap("probes");
         // Asked again, because the update above may have finished a texture swap. A swap draws the
@@ -453,8 +462,6 @@ impl Renderer {
         if inputs.dome_light_camera_visibility {
             (self.dome).show(&self.device, cb, inputs.texture_cap)?;
         }
-        let (mut lights, casters) = light::gather(&self.store, sun);
-        laps.lap("lights");
         if let Some(g) = &addresses {
             let (device, geometry) = (&self.device, &self.geometry);
             let projection = &inputs.projection;
