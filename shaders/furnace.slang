@@ -20,6 +20,8 @@ struct Capture
     uint unused;
     Surfel *surfels;
     Atomic<uint> *count;
+    // Each drawn instance's mesh, as `Surfel::mesh` keeps it.
+    uint *meshes;
 };
 
 [[vk::push_constant]]
@@ -102,7 +104,7 @@ Vertex captured(uint vertex, uint instance)
 }
 
 // Counted past the reserve, so the host can coarsen the spacing to fit.
-void append(float3 position, float3 albedo, float3 emission)
+void append(float3 position, uint mesh, float3 albedo, float3 emission)
 {
     // The face's, not the shading normal, which a smoothed flat wall tilts off its plane.
     float3 normal = cross(ddx(position), ddy(position));
@@ -114,5 +116,6 @@ void append(float3 position, float3 albedo, float3 emission)
     s.normal = dot(normal, normal) > 0 ? normalize(normal) : float3(0);
     s.albedo = packed(float4(albedo, 0));
     s.emission = packed(float4(emission, 0));
+    s.mesh = mesh;
     capture->surfels[i] = s;
 }

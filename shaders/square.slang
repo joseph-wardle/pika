@@ -13,6 +13,8 @@ struct Surfel
     // Red and green, then blue and 0, at half precision.
     uint2 albedo;
     uint2 emission;
+    // Its place among the captured meshes, whose light links it takes.
+    uint mesh;
 };
 
 // src/surfel.rs mirrors it.

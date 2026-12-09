@@ -11,15 +11,17 @@ use crate::geometry::{self, Addresses, Geometry};
 use crate::gpu::{self, Buffer};
 use crate::grid::Grid;
 use crate::light::{self, Caster, Light};
+use crate::link::Links;
 use crate::need::Footprint;
 use crate::shade::Shade;
 use crate::shadow::{Eye, Shadows};
+use crate::store::Store;
 
 /// Must match `Surfel` in `shaders/square.slang`.
-pub const BYTES: u64 = 40;
+pub const BYTES: u64 = 44;
 /// `Irradiance` and `Unbounced` in `shaders/square.slang`.
 const LIGHT: u64 = 16;
-/// 160 MB, and three times 64 MB of light.
+/// 176 MB, and three times 64 MB of light.
 pub const RESERVE: u32 = 1 << 22;
 /// Surfels across a probe cell, a hypothesis to measure on ALab.
 const PER_CELL: f32 = 4.0;
@@ -44,6 +46,7 @@ struct Capture {
     unused: u32,
     surfels: vk::DeviceAddress,
     count: vk::DeviceAddress,
+    meshes: vk::DeviceAddress,
 }
 
 /// Must match `Push` in `shaders/bounce.slang`.
@@ -64,6 +67,7 @@ struct BouncePush {
     unbounced: vk::DeviceAddress,
     lamp: vk::DeviceAddress,
     shadows: vk::DeviceAddress,
+    masks: vk::DeviceAddress,
 }
 
 /// The lamps a bake lights the surfels with, a lamp a step, and what casts their shadows.
@@ -72,6 +76,7 @@ pub struct Lamps<'a> {
     pub casters: &'a [Caster],
     pub geometry: &'a Geometry,
     pub addresses: Option<&'a Addresses>,
+    pub store: &'a Store,
 }
 
 /// The surfels' light after a step, for the probes.
@@ -106,6 +111,10 @@ pub struct Surfels {
     shadows: Shadows,
     /// The static meshes' draws, written by the host.
     records: Option<Buffer>,
+    /// Each drawn instance's place in `meshes`, written by the host.
+    places: Option<Buffer>,
+    /// Each of `meshes`' light-link mask, written by the host at a lamp step.
+    masks: Option<Buffer>,
     /// One `Capture` an axis, written by the host.
     captures: Buffer,
     count: Buffer,
@@ -144,6 +153,8 @@ impl Surfels {
             lamp: Buffer::host(device, size_of::<Light>() as u64, storage, host)?,
             shadows: Shadows::new(device, shadow, "the surfels' shadow pool")?,
             records: None,
+            places: None,
+            masks: None,
             captures: Buffer::host(device, captures, storage, host)?,
             count: Buffer::host(device, 4, storage, host)?,
             grid: None,
@@ -201,17 +212,10 @@ impl Surfels {
             self.state = State::Held;
             return Ok(());
         };
-        let bytes = gpu::bytes(&records);
-        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let records_buffer = match &mut self.records {
-            Some(b) if b.size >= bytes.len() as u64 => b,
-            slot => {
-                *slot = None;
-                let usage = vk::BufferUsageFlags::INDIRECT_BUFFER;
-                slot.insert(Buffer::host(device, bytes.len() as u64, usage, host)?)
-            }
-        };
-        records_buffer.bytes()[..bytes.len()].copy_from_slice(bytes);
+        let indirect = vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let records_buffer = written(&mut self.records, device, gpu::bytes(&records), indirect)?;
+        let places = geometry.places_of(&self.meshes);
+        let places = written(&mut self.places, device, gpu::bytes(&places), ADDRESSED)?.address;
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let reserve = match &mut self.reserve {
             Some(b) => b,
@@ -254,6 +258,7 @@ impl Surfels {
                 unused: 0,
                 surfels: reserve.address,
                 count: self.count.address,
+                meshes: places,
             };
             let at = axis * size_of::<Capture>();
             let bytes = gpu::bytes(std::slice::from_ref(&capture));
@@ -368,6 +373,7 @@ impl Surfels {
             unbounced: unbounced.address,
             lamp: 0,
             shadows: 0,
+            masks: 0,
         };
         let surfels = 0..self.held;
         self.unlit.record(cb, &[surfels], push);
@@ -383,11 +389,27 @@ impl Surfels {
         lamps: &Lamps,
         k: usize,
     ) -> Result<(), String> {
-        let (Some(reserve), Some(unbounced), Some(addresses), Some(grid)) =
-            (&self.reserve, &self.unbounced, lamps.addresses, self.grid)
-        else {
+        let (Some(reserve), Some(unbounced), Some(addresses), Some(grid), true) = (
+            &self.reserve,
+            &self.unbounced,
+            lamps.addresses,
+            self.grid,
+            self.held > 0,
+        ) else {
             return Ok(());
         };
+        // The mesh's collections, not its instancers', since a surfel keeps its mesh.
+        let links = Links::new(lamps.store);
+        let masks: Vec<u32> = (self.meshes.iter())
+            .map(|id| {
+                lamps
+                    .store
+                    .meshes()
+                    .get(id)
+                    .map_or(0, |m| links.mesh(m).light)
+            })
+            .collect();
+        let masks = written(&mut self.masks, device, gpu::bytes(&masks), ADDRESSED)?.address;
         let mut lamp = [Light {
             shadow: light::NO_SHADOW,
             ..lamps.lights[k]
@@ -437,6 +459,7 @@ impl Surfels {
             unbounced: unbounced.address,
             lamp: self.lamp.address,
             shadows: self.shadows.table(),
+            masks,
         };
         let surfels = 0..held;
         self.lit.record(cb, &[surfels], push);
@@ -477,6 +500,7 @@ impl Surfels {
             unbounced: unbounced.address,
             lamp: 0,
             shadows: 0,
+            masks: 0,
         };
         self.lists.link(cb, listed);
         barrier(&self.device, cb);
@@ -495,11 +519,39 @@ impl Surfels {
         memory += self.shadows.memory();
         memory += self.lists.memory();
         let light = self.light.iter().flatten().chain(&self.unbounced);
-        for b in self.reserve.iter().chain(&self.records).chain(light) {
+        let host = [&self.records, &self.places, &self.masks];
+        for b in self
+            .reserve
+            .iter()
+            .chain(host.into_iter().flatten())
+            .chain(light)
+        {
             memory += b.memory();
         }
         memory
     }
+}
+
+/// Host buffers the shaders read by address.
+const ADDRESSED: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+);
+
+/// `slot` holding `bytes`, grown to fit. No GPU work reading it may be pending.
+fn written<'a>(
+    slot: &'a mut Option<Buffer>,
+    device: &gpu::Device,
+    bytes: &[u8],
+    usage: vk::BufferUsageFlags,
+) -> Result<&'a Buffer, String> {
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let buffer = match slot.take().filter(|b| b.size >= bytes.len() as u64) {
+        Some(b) => slot.insert(b),
+        None => slot.insert(Buffer::host(device, bytes.len() as u64, usage, host)?),
+    };
+    buffer.bytes()[..bytes.len()].copy_from_slice(bytes);
+    Ok(buffer)
 }
 
 /// The capture's pixels looking along `axis`: across the image, then up it, as `turned` in

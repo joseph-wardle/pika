@@ -572,6 +572,20 @@ impl Geometry {
         (records, groups)
     }
 
+    /// Each drawn instance's mesh as its place in `meshes`, 0 for meshes not among them.
+    pub fn places_of(&self, meshes: &BTreeSet<u64>) -> Vec<u32> {
+        let Some(t) = self.draws.as_ref().map(|d| &d.tables) else {
+            return Vec::new();
+        };
+        let mut places = vec![0; t.instances.len()];
+        for (place, id) in meshes.iter().enumerate() {
+            for row in t.rows.get(id).into_iter().flatten() {
+                places[row.instances.clone()].fill(place as u32);
+            }
+        }
+        places
+    }
+
     pub fn instances(&self) -> impl Iterator<Item = (&Instance, &[f32; 6])> {
         self.draws.iter().flat_map(|d| {
             let t = &d.tables;

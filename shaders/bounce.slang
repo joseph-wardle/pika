@@ -26,6 +26,7 @@ struct Push
     Unbounced *unbounced;
     Light *lamp;
     Shadow *shadows;
+    uint *masks;
 };
 
 [[vk::push_constant]]
@@ -73,8 +74,7 @@ void unlit(uint3 thread : SV_DispatchThreadID)
     }
 }
 
-// The lamp's light, through one lookup from its centre, added to the side facing it. Light links
-// wait for the surfels' meshes.
+// The lamp's light, through one lookup from its centre, added to the side facing it.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lit(uint3 thread : SV_DispatchThreadID)
@@ -84,7 +84,7 @@ void lit(uint3 thread : SV_DispatchThreadID)
     {
         uint s = push.first + i;
         Surfel f = push.surfels[s];
-        if (!lit_by(lamp, f.position, 0xffffffff))
+        if (!lit_by(lamp, f.position, push.masks[f.mesh]))
             continue;
         Incident e = incident_light(lamp, f.position, f.normal);
         float c = dot(f.normal, e.direction);

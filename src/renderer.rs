@@ -444,6 +444,7 @@ impl Renderer {
             casters: &casters,
             geometry: &self.geometry,
             addresses: addresses.as_ref(),
+            store: &self.store,
         };
         let surfels = &mut self.surfels;
         (self.probes).bake(&self.device, cb, surfels, &lamps, &dome, budget)?;
