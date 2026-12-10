@@ -47,8 +47,9 @@ POOLED = {"receding": 1}
 CACHED = {"moving": True, "lamps": False}
 # Drawn twice, bit for bit.
 REPEATED = {"receding"}
-# A render is a Houdini process of about 1 GB with a few busy threads.
-RENDERS = 8
+# A render is a Houdini process of about 1 GB with a few busy threads, and a Pika session of up to
+# about 1.5 GB of video memory, which eight beside the engine and film checks overrun on 16 GB.
+RENDERS = 6
 # A reference process holds up to 1.4 GB (Houdini 22's hython), beside check.sh's other renders.
 REFERENCES = 8
 # Pika's pixel filter (src/film.rs).
