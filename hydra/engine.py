@@ -2,7 +2,7 @@
 
     python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
         <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda> <sealed.usda> \
-        <holed.usda> <glowing.usda> <sphere.usda>
+        <holed.usda> <glowing.usda> <sphere.usda> <rooms.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -52,6 +52,9 @@ THRESHOLD = 0.01
 LAMPED = 0.05
 # Of a lamp's bounced light linked away from every wall, as a share of its bounce.
 UNLINKED = 0.01
+# Of the lamp's bounce in its own room, the share the room behind a wall may gather. It gathers
+# 0.003, and 0.16 through a doorway or with the lamp's shadows off.
+WALLED = 0.01
 # src/grid.rs STEPS, a bake's steps.
 STEPS = 128
 # src/grid.rs PAUSED and MOVING, a bake's GPU budget a frame, in ms.
@@ -476,6 +479,43 @@ def lamp_bounces(sphere, fbo):
           "linked away")
 
 
+def doorway(stage):
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        stage.GetPrimAtPath("/world/door").SetActive(False)
+
+
+def unshadowed(stage):
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        UsdLux.ShadowAPI.Apply(stage.GetPrimAtPath("/world/lamp")).CreateShadowEnableAttr(False)
+
+
+def walled(rooms, fbo, edit=None):
+    """The share of the lamp's bounce in the first room that the second gathers."""
+    probes = baked(rooms, fbo, edit)
+
+    def room(lo):
+        return mean_bounce(valid(probes, lambda p: lo < p[0] < lo + 1
+                                 and all(0 < x < 1 for x in p[1:])))
+    return room(1) / room(0)
+
+
+def walls_hold(rooms, fbo):
+    """A wall keeps a lamp's bounce in its room, which a doorway or the lamp's shadows off
+    let through."""
+    for name, edit in (("a doorway", doorway), ("the lamp's shadows off", unshadowed)):
+        leak = walled(rooms, fbo, edit)
+        if leak <= WALLED:
+            sys.exit(f"engine: the control failed: with {name}, the room behind the wall gathers "
+                     f"{leak:.4f} of the lamp's bounce")
+        print(f"engine: with {name}, the room behind the wall gathers {leak:.4f} of the lamp's "
+              "bounce")
+    leak = walled(rooms, fbo)
+    if leak > WALLED:
+        sys.exit(f"engine: the room behind the wall gathers {leak:.4f} of the lamp's bounce, not "
+                 f"under {WALLED}")
+    print(f"engine: the room behind the wall gathers {leak:.4f} of the lamp's bounce")
+
+
 def repeats(partitions, fbo):
     """Two sessions bake the same probes to the bit, though the surfels' order in a list is not."""
     first, second = baked(partitions, fbo), baked(partitions, fbo)
@@ -554,7 +594,7 @@ def slices(partitions, fbo):
 
 
 def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed,
-         glowing, sphere):
+         glowing, sphere, rooms):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -647,11 +687,12 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     dark(sealed, holed, fbo)
     glows(glowing, fbo)
     lamp_bounces(sphere, fbo)
+    walls_hold(rooms, fbo)
     repeats(partitions, fbo)
     slices(partitions, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 15:
+    if len(sys.argv) != 16:
         sys.exit(__doc__)
     main(*sys.argv[1:])
