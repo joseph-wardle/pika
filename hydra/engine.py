@@ -55,6 +55,10 @@ UNLINKED = 0.01
 # Of the lamp's bounce in its own room, the share the room behind a wall may gather. It gathers
 # 0.003, and 0.16 through a doorway or with the lamp's shadows off.
 WALLED = 0.01
+# The sphere's lamp's intensity once changed, and how near its relit bounce must come to a fresh
+# session's at it.
+DIMMED = 20
+RELIT = 1e-3
 # src/grid.rs STEPS, a bake's steps.
 STEPS = 128
 # src/grid.rs PAUSED and MOVING, a bake's GPU budget a frame, in ms.
@@ -458,9 +462,6 @@ def lamp_bounces(sphere, fbo):
     lux = UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp")).GetIntensityAttr().Get() / 4
     once = ALBEDO * (4 * math.pi * lux - THRESHOLD * walls) / (math.pi * walls)
     expected = once / (1 - ALBEDO)
-
-    def centred(p):
-        return sum(x * x for x in p) < 0.8 ** 2
     inside = valid(baked(sphere, fbo), centred)
     if not inside:
         sys.exit("engine: the sphere baked no valid probes inside it")
@@ -514,6 +515,72 @@ def walls_hold(rooms, fbo):
         sys.exit(f"engine: the room behind the wall gathers {leak:.4f} of the lamp's bounce, not "
                  f"under {WALLED}")
     print(f"engine: the room behind the wall gathers {leak:.4f} of the lamp's bounce")
+
+
+def bakes(probes):
+    """Each bake in a PIKA_PROBES file, as `valid` reads it."""
+    return [b"bake " + b for b in probes.split(b"bake ")[1:]]
+
+
+def centred(p):
+    return sum(x * x for x in p) < 0.8 ** 2
+
+
+def dimmed(stage):
+    UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp")).GetIntensityAttr().Set(DIMMED)
+
+
+def relights(sphere, fbo):
+    """A lamp changed once leaves the bake, and rejoins it once the bake without it lands, from
+    the same capture, bouncing as in a fresh session. Changed each frame, it stays out, and the bake
+    without it lands once and stays until the lamp holds still and rejoins."""
+    expected = mean_bounce(valid(baked(sphere, fbo, dimmed), centred))
+    with tempfile.NamedTemporaryFile(suffix=".probes") as f:
+        os.environ["PIKA_PROBES"] = f.name
+        engine, stage, params = scene(sphere)
+        del os.environ["PIKA_PROBES"]
+
+        def landed():
+            with open(f.name, "rb") as probes:
+                return [mean_bounce(valid(b, centred)) for b in bakes(probes.read())]
+        converge(engine, stage, params, fbo)
+        lit = landed()[0]
+        if abs(lit / expected - 1) <= RELIT:
+            sys.exit(f"engine: the control failed: the lamp bounces {lit:.4f} before it changes")
+        dimmed(stage)
+        converge(engine, stage, params, fbo)
+        once = landed()
+        if len(once) != 3 or once[1] > UNLINKED * lit or abs(once[2] / expected - 1) > RELIT:
+            sys.exit(f"engine: the lamp changed once baked {once}, not {lit:.4f}, then none and "
+                     f"{expected:.4f}")
+        intensity = UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp")).GetIntensityAttr()
+        deadline = time.monotonic() + PATIENCE
+        changes = 0
+        while len(landed()) < 4:
+            changes += 1
+            intensity.Set(DIMMED + changes % 2 + 1)
+            frame(engine, stage, params, fbo)
+            if time.monotonic() > deadline:
+                sys.exit(f"engine: the bake without a lamp changed each frame did not land in "
+                         f"{PATIENCE} s")
+        for _ in range(STILL):
+            changes += 1
+            intensity.Set(DIMMED + changes % 2 + 1)
+            frame(engine, stage, params, fbo)
+        changing = landed()
+        if len(changing) != 4 or changing[3] > UNLINKED * lit or engine.IsConverged():
+            sys.exit(f"engine: the lamp changed each frame baked {changing[3:]}, not one bake "
+                     "without it that stays")
+        dimmed(stage)
+        converge(engine, stage, params, fbo)
+        still = landed()
+        captured = engine.GetRenderStats()["captured"]
+    if len(still) != 5 or abs(still[4] / expected - 1) > RELIT or captured != 1:
+        sys.exit(f"engine: the lamp held still baked {still[4:]} from {captured:.0f} captures, "
+                 f"not {expected:.4f} from 1")
+    print(f"engine: the lamp changed once baked none then {once[2]:.4f}, {expected:.4f} fresh, "
+          f"changed each frame for {changes} frames baked none once, then held still baked "
+          f"{still[4]:.4f}, all from 1 capture")
 
 
 def repeats(partitions, fbo):
@@ -688,6 +755,7 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     glows(glowing, fbo)
     lamp_bounces(sphere, fbo)
     walls_hold(rooms, fbo)
+    relights(sphere, fbo)
     repeats(partitions, fbo)
     slices(partitions, fbo)
 
