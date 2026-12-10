@@ -230,13 +230,24 @@ def halve(stage):
         sun.GetIntensityAttr().Set(sun.GetIntensityAttr().Get() / 2)
 
 
+def unbaked(engine, stage, params, state):
+    """The meshes moved there and back, so none is static and nothing bakes: a light's change then
+    reaches the image through the film alone, not a bake that leaves the light out a while."""
+    engine.SetCameraState(*state)
+    for offset in (Gf.Vec3d(0, 0, 1), Gf.Vec3d(0, 0, 0)):
+        place(stage, offset)
+        engine.Render(stage.GetPseudoRoot(), params)
+
+
 def light(path, fbo):
     reference, reference_stage, params = scene(path)
     state = camera(reference_stage, 0)
+    unbaked(reference, reference_stage, params, state)
     halve(reference_stage)
     after = converged(reference, reference_stage, params, fbo, state)
     bound = error(alone(path, fbo, state, halve), after)
     engine, stage, params = scene(path)
+    unbaked(engine, stage, params, state)
     before = converged(engine, stage, params, fbo, state)
     halve(stage)
     old = error(before, after)
