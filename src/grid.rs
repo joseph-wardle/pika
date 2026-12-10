@@ -9,6 +9,7 @@ use ash::vk;
 use crate::dome;
 use crate::draw;
 use crate::gpu::{self, Buffer};
+use crate::light::{self, Caster, Light};
 use crate::link::Links;
 use crate::store::{Instancer, Instancing, Store};
 use crate::surfel::{self, Lamps, Listed, Lit, Square, Surfels};
@@ -120,6 +121,47 @@ pub fn points(store: &Store, statics: &BTreeMap<u64, Vec<[f64; 16]>>) -> Vec<[f3
     world
 }
 
+/// A lamp as the bake last saw it: its light, its shadow link if it casts, and whether the bake
+/// lights it.
+struct Seen {
+    light: Light,
+    shadow: Option<u32>,
+    lit: bool,
+}
+
+/// Updates `seen` from the lamps now. A lamp seen changing leaves the bake, and rejoins once it is
+/// unchanged while the bake is `idle`, so one animated or dragged doesn't restart it each frame.
+/// A new lamp joins at once. Returns whether the lamps the bake lights changed.
+fn judge(
+    seen: &mut BTreeMap<u64, Seen>,
+    lights: &[Light],
+    casters: &[Caster],
+    ids: &[u64],
+    idle: bool,
+) -> bool {
+    let mut changed = false;
+    let mut now = BTreeMap::new();
+    for (k, &id) in ids.iter().enumerate() {
+        let shadow = casters.iter().find(|c| c.light == k).map(|c| c.link);
+        let light = Light {
+            shadow: light::NO_SHADOW,
+            ..lights[k]
+        };
+        let last = seen.remove(&id);
+        let was = last.as_ref().is_some_and(|s| s.lit);
+        let lit = match last {
+            None => true,
+            Some(s) if (s.light, s.shadow) != (light, shadow) => false,
+            Some(s) => s.lit || idle,
+        };
+        changed |= lit != was;
+        now.insert(id, Seen { light, shadow, lit });
+    }
+    changed |= seen.values().any(|s| s.lit);
+    *seen = now;
+    changed
+}
+
 /// Must match `Push` in `shaders/probe.slang`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -199,7 +241,7 @@ fn summed(read: &[u8], grid: Grid) -> impl Iterator<Item = Summed> + '_ {
 #[derive(PartialEq)]
 enum State {
     Due,
-    /// Lighting the surfels with this lamp next.
+    /// Lighting the surfels with the nth lamp the bake lights next.
     Lighting(usize),
     /// Recorded up to this step, in frames so far.
     Baking(u32),
@@ -238,6 +280,8 @@ pub struct Probes {
     grid: Option<Grid>,
     baked: Option<Grid>,
     state: State,
+    /// By id, each lamp as last seen.
+    lamps: BTreeMap<u64, Seen>,
     /// The steps the last frame recorded, and the GPU time a step took when last measured.
     pub recorded: u32,
     per_step: Option<Duration>,
@@ -281,6 +325,7 @@ impl Probes {
             grid: None,
             baked: None,
             state: State::Baked,
+            lamps: BTreeMap::new(),
             recorded: 0,
             per_step: None,
             visibility: 0.0,
@@ -304,9 +349,9 @@ impl Probes {
         };
     }
 
-    /// Whether the probes hold the static scene's visibility.
+    /// Whether the probes hold the static scene's visibility and every lamp's bounce.
     pub fn settled(&self) -> bool {
-        self.state == State::Baked
+        self.state == State::Baked && self.lamps.values().all(|l| l.lit)
     }
 
     /// Records the next slice of the bake under `dome`, outside a render pass: a lamp lighting
@@ -322,6 +367,16 @@ impl Probes {
         budget: Duration,
     ) -> Result<(), String> {
         self.recorded = 0;
+        let idle = self.state == State::Baked;
+        if judge(
+            &mut self.lamps,
+            lamps.lights,
+            lamps.casters,
+            lamps.ids,
+            idle,
+        ) {
+            self.restart(self.grid);
+        }
         let Some(grid) = self.grid else {
             return Ok(());
         };
@@ -330,11 +385,12 @@ impl Probes {
             surfels.unlit(cb);
             self.state = State::Lighting(0);
         }
-        if let State::Lighting(lamp) = self.state {
-            if lamp < lamps.lights.len() {
+        if let State::Lighting(n) = self.state {
+            let mut lit = (lamps.ids.iter().enumerate()).filter(|(_, id)| self.lamps[*id].lit);
+            if let Some((k, _)) = lit.nth(n) {
                 surfel::barrier(&self.device, cb);
-                surfels.light(device, cb, lamps, lamp)?;
-                self.state = State::Lighting(lamp + 1);
+                surfels.light(device, cb, lamps, k)?;
+                self.state = State::Lighting(n + 1);
                 return Ok(());
             }
             self.state = State::Baking(0);
@@ -558,6 +614,86 @@ fn carried<'a>(instancers: &HashMap<&str, &'a Instancer>, mut at: Option<&'a Ins
 mod tests {
     use super::*;
     use crate::store::{InstanceCategories, InstancePrimvars};
+
+    fn lamp(lux: f32) -> Light {
+        Light::distant([0.0, 0.0, 1.0], [lux; 3])
+    }
+
+    /// Whether the lamps the bake lights changed, and which it lights after.
+    fn judged(
+        seen: &mut BTreeMap<u64, Seen>,
+        lights: &[Light],
+        casters: &[Caster],
+        idle: bool,
+    ) -> (bool, Vec<bool>) {
+        let ids: Vec<u64> = (0..lights.len() as u64).collect();
+        let changed = judge(seen, lights, casters, &ids, idle);
+        (changed, seen.values().map(|s| s.lit).collect())
+    }
+
+    #[test]
+    fn a_changing_lamp_leaves_the_bake_until_still_with_none_in_progress() {
+        let mut seen = BTreeMap::new();
+        assert_eq!(
+            judged(&mut seen, &[lamp(1.0)], &[], false),
+            (true, vec![true])
+        );
+        assert_eq!(
+            judged(&mut seen, &[lamp(1.0)], &[], false),
+            (false, vec![true])
+        );
+        assert_eq!(
+            judged(&mut seen, &[lamp(2.0)], &[], false),
+            (true, vec![false])
+        );
+        assert_eq!(
+            judged(&mut seen, &[lamp(3.0)], &[], true),
+            (false, vec![false])
+        );
+        assert_eq!(
+            judged(&mut seen, &[lamp(3.0)], &[], false),
+            (false, vec![false])
+        );
+        assert_eq!(
+            judged(&mut seen, &[lamp(3.0)], &[], true),
+            (true, vec![true])
+        );
+        // Control: a lamp that is out leaves nothing to restart when removed, a lit one does.
+        judged(&mut seen, &[lamp(3.0), lamp(1.0)], &[], false);
+        judged(&mut seen, &[lamp(3.0), lamp(4.0)], &[], false);
+        assert_eq!(
+            judged(&mut seen, &[lamp(3.0)], &[], false),
+            (false, vec![true])
+        );
+        assert_eq!(judged(&mut seen, &[], &[], false), (true, vec![]));
+    }
+
+    #[test]
+    fn a_lamp_changes_with_its_shadow_link_but_not_its_map() {
+        let caster = |link| Caster {
+            id: 0,
+            light: 0,
+            link,
+        };
+        let mut seen = BTreeMap::new();
+        judged(&mut seen, &[lamp(1.0)], &[caster(0)], false);
+        let mapped = Light {
+            shadow: 7,
+            ..lamp(1.0)
+        };
+        assert_eq!(
+            judged(&mut seen, &[mapped], &[caster(0)], false),
+            (false, vec![true])
+        );
+        assert_eq!(
+            judged(&mut seen, &[mapped], &[caster(2)], false),
+            (true, vec![false])
+        );
+        assert_eq!(
+            judged(&mut seen, &[mapped], &[], false),
+            (false, vec![false])
+        );
+    }
 
     /// A room of points, 10 units a side, with `far` points split between two corners 1 km out.
     fn room(far: usize) -> Vec<[f32; 3]> {

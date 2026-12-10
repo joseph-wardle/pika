@@ -436,12 +436,13 @@ impl Renderer {
         if relit {
             self.probes.restart(self.grid);
         }
-        let (mut lights, casters) = light::gather(&self.store, sun);
+        let (mut lights, casters, ids) = light::gather(&self.store, sun);
         laps.lap("lights");
         let budget = if paused { grid::PAUSED } else { grid::MOVING };
         let lamps = Lamps {
             lights: &lights,
             casters: &casters,
+            ids: &ids,
             geometry: &self.geometry,
             addresses: addresses.as_ref(),
             store: &self.store,

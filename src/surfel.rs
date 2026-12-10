@@ -74,6 +74,8 @@ struct BouncePush {
 pub struct Lamps<'a> {
     pub lights: &'a [Light],
     pub casters: &'a [Caster],
+    /// Each light's id in the store, the lifted sun's its dome's.
+    pub ids: &'a [u64],
     pub geometry: &'a Geometry,
     pub addresses: Option<&'a Addresses>,
     pub store: &'a Store,
