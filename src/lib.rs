@@ -23,6 +23,7 @@ mod shade;
 pub mod shader;
 mod shadow;
 mod smooth;
+mod sort;
 mod stats;
 mod store;
 mod subdiv;

@@ -224,10 +224,10 @@ const GAP: f32 = 0.1;
 
 /// Whether the lists link stacked planes in order, whatever the surfels' order, and fail to when
 /// reversed. Prints the counts.
-pub fn lists(device: &gpu::Device, shader: &Shader) -> Result<bool, String> {
+pub fn lists(device: &gpu::Device, shader: &Shader, sort: &Shader) -> Result<bool, String> {
     let up = [0.0, 0.0, 1.0];
     let stacked = planes(up);
-    let mut listed = Listed::new(device, shader, stacked.len())?;
+    let mut listed = Listed::new(device, shader, sort, stacked.len())?;
     let links = listed.links(&stacked, up)?;
     let stacked_order = order(&links, plane);
     let shuffle = shuffle(stacked.len());
@@ -357,14 +357,19 @@ struct Listed<'a> {
 }
 
 impl<'a> Listed<'a> {
-    fn new(device: &'a gpu::Device<'a>, shader: &Shader, count: usize) -> Result<Self, String> {
+    fn new(
+        device: &'a gpu::Device<'a>,
+        shader: &Shader,
+        sort: &Shader,
+        count: usize,
+    ) -> Result<Self, String> {
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let storage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let read = vk::BufferUsageFlags::TRANSFER_DST;
         Ok(Self {
             commands: Commands::new(device)?,
-            lists: Lists::new(device, &shader.spirv)?,
+            lists: Lists::new(device, &shader.spirv, &sort.spirv)?,
             surfels: Buffer::host(device, count as u64 * surfel::BYTES, storage, host)?,
             links: Buffer::host(device, count as u64 * 8, read, host)?,
             device,

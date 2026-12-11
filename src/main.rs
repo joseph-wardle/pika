@@ -50,7 +50,7 @@ fn run() -> Result<(), String> {
         "opened [{index}] {}, queue family {}",
         instance.devices[index].name, device.queue_family
     );
-    let ([shader, lists], _) = shader::builtins(["check", "lists"])?;
+    let ([shader, lists, sort], _) = shader::builtins(["check", "lists", "sort"])?;
     println!(
         "slangc {}: check.slang is {} SPIR-V words",
         shader.slangc_version,
@@ -67,7 +67,7 @@ fn run() -> Result<(), String> {
         check::SHIFTED_MISMATCHES
     );
 
-    let listed_in_order = check::lists(&device, &lists)?;
+    let listed_in_order = check::lists(&device, &lists, &sort)?;
 
     // Read the count after the device is destroyed, because vkDestroyDevice reports leaks.
     drop(offscreen);

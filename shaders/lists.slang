@@ -15,8 +15,8 @@ struct Push
     Atomic<uint> *counts;
     // The counts scanned in place: each list's first member, with the total after the last list.
     uint *starts;
-    // Each surfel's place within its list.
-    uint *slots;
+    // Each list then distance along the direction, by surfel and then sorted with the members.
+    uint2 *keys;
     uint *members;
     // Each surfel's neighbours before and after it.
     uint2 *links;
@@ -25,9 +25,11 @@ struct Push
 [[vk::push_constant]]
 ConstantBuffer<Push> push;
 
-uint list_of(uint s)
+// Its distance along the direction as bits that order as the distances do, -0 as 0.
+uint ordered(float t)
 {
-    return list_of(push.square, push.surfels[s].position);
+    uint u = asuint(t == 0 ? 0 : t);
+    return u ^ ((u >> 31) != 0 ? 0xffffffff : 0x80000000);
 }
 
 [shader("compute")]
@@ -37,7 +39,11 @@ void count(uint3 thread : SV_DispatchThreadID)
     for (uint i = thread.x; i < push.count; i += push.stride)
     {
         uint s = push.first + i;
-        push.slots[s] = push.counts[list_of(s)].increment();
+        float3 p = push.surfels[s].position;
+        uint l = list_of(push.square, p);
+        push.counts[l].increment();
+        push.keys[s] = uint2(ordered(dot(p, push.square.direction)), l);
+        push.members[s] = s;
     }
 }
 
@@ -68,51 +74,77 @@ void scan(uint3 lane : SV_GroupThreadID)
     }
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void fill(uint3 thread : SV_DispatchThreadID)
+// Sorted place k before j: by key, then by position.
+bool sorted_before(uint k, uint j)
 {
-    for (uint i = thread.x; i < push.count; i += push.stride)
-    {
-        uint s = push.first + i;
-        push.members[push.starts[list_of(s)] + push.slots[s]] = s;
-    }
+    uint2 a = push.keys[k];
+    uint2 b = push.keys[j];
+    if (any(a != b))
+        return a.y < b.y || (a.y == b.y && a.x < b.x);
+    uint m = push.members[k];
+    uint n = push.members[j];
+    return tied_before(push.surfels[m].position, m, push.surfels[n].position, n);
 }
 
-// The nearest members either side, which sorts and links each list at once.
+// The nearest sorted place before k among [a, b), or NONE.
+uint latest(uint k, uint a, uint b)
+{
+    uint best = NONE;
+    for (uint j = a; j < b; j++)
+        if (j != k && sorted_before(j, k) && (best == NONE || sorted_before(best, j)))
+            best = j;
+    return best;
+}
+
+// The nearest sorted place after k among [a, b), or NONE.
+uint earliest(uint k, uint a, uint b)
+{
+    uint best = NONE;
+    for (uint j = a; j < b; j++)
+        if (j != k && sorted_before(k, j) && (best == NONE || sorted_before(j, best)))
+            best = j;
+    return best;
+}
+
+uint member(uint k)
+{
+    return k == NONE ? NONE : push.members[k];
+}
+
+// The start of the run of keys equal to place k's.
+uint run_start(uint k)
+{
+    uint2 key = push.keys[k];
+    while (k > 0 && all(push.keys[k - 1] == key))
+        k--;
+    return k;
+}
+
+// The end of the run of keys equal to place k's, among `end` places.
+uint run_end(uint k, uint end)
+{
+    uint2 key = push.keys[k];
+    while (k < end && all(push.keys[k] == key))
+        k++;
+    return k;
+}
+
+// Each sorted surfel's neighbours, its run of equal keys ordered by position. Past its run, the
+// nearest of the run before or after in the same list.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void link(uint3 thread : SV_DispatchThreadID)
 {
-    float3 d = push.square.direction;
+    uint end = push.first + push.count;
     for (uint i = thread.x; i < push.count; i += push.stride)
     {
-        uint s = push.first + i;
-        float3 p = push.surfels[s].position;
-        uint l = list_of(push.square, p);
-        uint2 n = uint2(NONE);
-        float3 a = 0;
-        float3 b = 0;
-        for (uint k = push.starts[l]; k < push.starts[l + 1]; k++)
-        {
-            uint m = push.members[k];
-            if (m == s)
-                continue;
-            float3 q = push.surfels[m].position;
-            if (before(q, m, p, s, d))
-            {
-                if (n.x == NONE || before(a, n.x, q, m, d))
-                {
-                    n.x = m;
-                    a = q;
-                }
-            }
-            else if (n.y == NONE || before(q, m, b, n.y, d))
-            {
-                n.y = m;
-                b = q;
-            }
-        }
-        push.links[s] = n;
+        uint k = push.first + i;
+        uint list = push.keys[k].y;
+        uint a = run_start(k);
+        uint b = run_end(k, end);
+        uint before = a > 0 && push.keys[a - 1].y == list ? run_start(a - 1) : a;
+        uint after = b < end && push.keys[b].y == list ? run_end(b, end) : b;
+        uint2 n = uint2(latest(k, before, b), earliest(k, a, after));
+        push.links[push.members[k]] = uint2(member(n.x), member(n.y));
     }
 }
