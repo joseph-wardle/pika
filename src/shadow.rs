@@ -79,6 +79,8 @@ impl Shadow {
 #[derive(Clone, Copy)]
 struct Constants {
     camera: vk::DeviceAddress,
+    surfels: vk::DeviceAddress,
+    lamp: vk::DeviceAddress,
     points: vk::DeviceAddress,
     vertices: vk::DeviceAddress,
     instances: vk::DeviceAddress,
@@ -188,6 +190,31 @@ impl Maps {
     }
 }
 
+/// What marks the tiles: the camera's pixels, or the surfels a lamp lights.
+#[derive(Clone, Copy, Default)]
+struct Marking {
+    camera: vk::DeviceAddress,
+    surfels: vk::DeviceAddress,
+    lamp: vk::DeviceAddress,
+}
+
+/// What a fit sizes the levels for: a point's texel is `pixel` times its clip w, at least `near`,
+/// and distant clipmaps centre on `centre`.
+pub struct Eye {
+    pub centre: [f64; 3],
+    pub pixel: f64,
+    pub near: f64,
+}
+
+/// What the passes after the mark need of `start`'s frame.
+struct Pass {
+    shadows: u32,
+    pool_pages: u32,
+    faces: u32,
+    moved: Vec<u32>,
+    remembered: u32,
+}
+
 /// A shadow as last recorded, keyed by its light's id.
 #[derive(Clone, Copy)]
 struct Held {
@@ -203,6 +230,7 @@ pub struct Shadows {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     mark: gpu::Compute,
+    mark_surfels: gpu::Compute,
     count: gpu::Compute,
     choose: gpu::Compute,
     assign: gpu::Compute,
@@ -236,10 +264,12 @@ pub struct Shadows {
     extent: [u32; 2],
     recorded: bool,
     warned: [bool; 2],
+    /// The pool's name in warnings.
+    named: &'static str,
 }
 
 impl Shadows {
-    pub fn new(device: &gpu::Device, spirv: &[u32]) -> Result<Self, String> {
+    pub fn new(device: &gpu::Device, spirv: &[u32], named: &'static str) -> Result<Self, String> {
         let limits = device.limits();
         let most = (limits
             .max_framebuffer_width
@@ -262,6 +292,7 @@ impl Shadows {
             layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
             mark: compute(c"mark")?,
+            mark_surfels: compute(c"mark_surfels")?,
             count: compute(c"count")?,
             choose: compute(c"choose")?,
             assign: compute(c"assign")?,
@@ -306,6 +337,7 @@ impl Shadows {
             extent: [0; 2],
             recorded: false,
             warned: [false; 2],
+            named,
         };
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
@@ -381,7 +413,6 @@ impl Shadows {
         lights: &mut [Light],
         casters: &[Caster],
     ) -> Result<(), String> {
-        let pool = (self.pool.as_ref()).ok_or("shadows fit before their pool was reserved")?;
         let unproject = invert(&camera.view_projection.map(|r| r.map(f64::from)))
             .ok_or("the camera's view-projection matrix is singular")?;
         let centre = match camera.eye {
@@ -398,6 +429,31 @@ impl Shadows {
             0.0 => projection[14] / (projection[10] - 1.0),
             _ => 1.0,
         };
+        self.extent = extent;
+        let eye = Eye {
+            centre,
+            pixel,
+            near,
+        };
+        self.fit_to(device, geometry, addresses, &eye, lights, casters)
+    }
+
+    /// Fits each distant light's clipmap to `eye` and each local light's cube to the light.
+    pub fn fit_to(
+        &mut self,
+        device: &gpu::Device,
+        geometry: &Geometry,
+        addresses: &Addresses,
+        eye: &Eye,
+        lights: &mut [Light],
+        casters: &[Caster],
+    ) -> Result<(), String> {
+        let pool = (self.pool.as_ref()).ok_or("shadows fit before their pool was reserved")?;
+        let Eye {
+            centre,
+            pixel,
+            near,
+        } = *eye;
         let (distant, local): (Vec<_>, Vec<_>) = casters
             .iter()
             .partition(|c| lights[c.light].shape == light::DISTANT);
@@ -495,7 +551,6 @@ impl Shadows {
             });
         }
         self.fitted = made;
-        self.extent = extent;
         Ok(())
     }
 
@@ -513,15 +568,62 @@ impl Shadows {
         camera: &View,
         moved: Option<&[u32]>,
     ) -> Result<(), String> {
-        self.recorded = false;
-        let (Some(pool), Some(maps)) = (&self.pool, &self.maps) else {
+        let cb = commands.buffer();
+        let marking = Marking {
+            camera: camera.constants(),
+            ..Marking::default()
+        };
+        let Some(pass) = self.start(cb, geometry, marking, moved) else {
             return Self::skip(commands);
         };
+        let [w, h] = self.extent;
+        let pixels = 0..w * h;
+        self.mark.record(cb, &[pixels], self.push());
+        self.draw_pages(cb, geometry, &pass, |span| commands.mark(span))
+    }
+
+    /// Records the passes for the lamp `fit_to` fitted, marked from the `held` surfels at `surfels`
+    /// that the light at `lamp` reaches, outside a render pass. Returns whether it drew any. No GPU
+    /// work may be pending.
+    pub fn record_surfels(
+        &mut self,
+        cb: vk::CommandBuffer,
+        geometry: &Addresses,
+        surfels: vk::DeviceAddress,
+        held: u32,
+        lamp: vk::DeviceAddress,
+    ) -> Result<bool, String> {
+        let marking = Marking {
+            camera: 0,
+            surfels,
+            lamp,
+        };
+        let Some(pass) = self.start(cb, geometry, marking, None) else {
+            return Ok(false);
+        };
+        let surfels = 0..held;
+        self.mark_surfels.record(cb, &[surfels], self.push());
+        self.draw_pages(cb, geometry, &pass, |_| Ok(()))?;
+        Ok(true)
+    }
+
+    /// Uploads this frame's shadows and clears what the mark writes, or is `None` with nothing to
+    /// draw.
+    fn start(
+        &mut self,
+        cb: vk::CommandBuffer,
+        geometry: &Addresses,
+        marking: Marking,
+        moved: Option<&[u32]>,
+    ) -> Option<Pass> {
+        self.recorded = false;
+        let (Some(pool), Some(maps)) = (&self.pool, &self.maps) else {
+            return None;
+        };
         if self.fitted.is_empty() || geometry.count == 0 {
-            return Self::skip(commands);
+            return None;
         }
         self.recorded = true;
-        let cb = commands.buffer();
         // 0 marks an instance that hasn't moved since a fresh frame.
         self.frame = self.frame.wrapping_add(1).max(1);
         // Tiles are stored per shadow, so pages are kept only while the same lights cast in the same
@@ -550,7 +652,9 @@ impl Shadows {
             })
             .collect();
         let constants = Constants {
-            camera: camera.constants(),
+            camera: marking.camera,
+            surfels: marking.surfels,
+            lamp: marking.lamp,
             points: geometry.points,
             vertices: geometry.vertices,
             instances: geometry.instances,
@@ -610,13 +714,40 @@ impl Shadows {
                 vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
         barrier(d, cb, written);
-        let push = |first, count, stride| Push {
-            constants: self.constants.address,
+        Some(Pass {
+            shadows: shadows.len() as u32,
+            pool_pages: pool.pages,
+            faces,
+            moved: moved.to_vec(),
+            remembered: if fresh {
+                geometry.instance_count
+            } else {
+                moving.len() as u32
+            },
+        })
+    }
+
+    fn push(&self) -> impl Fn(u32, u32, u32) -> Push + Copy {
+        let constants = self.constants.address;
+        move |first, count, stride| Push {
+            constants,
             first,
             count,
             stride,
             pad: 0,
-        };
+        }
+    }
+
+    /// Gives the marked tiles pages and draws them, after the mark, timing its spans by `mark`.
+    fn draw_pages(
+        &self,
+        cb: vk::CommandBuffer,
+        geometry: &Addresses,
+        pass: &Pass,
+        mut mark: impl FnMut(&'static str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let d = &self.device;
+        let push = self.push();
         let computed = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -624,21 +755,14 @@ impl Shadows {
             .dst_access_mask(
                 vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
-        let [w, h] = self.extent;
-        let pixels = 0..w * h;
-        let entries = 0..shadows.len() as u32 * LEVELS * TILES * TILES;
-        let pool_pages = 0..pool.pages;
-        let texels = 0..pool.pages * PAGE * PAGE;
-        let casting = 0..geometry.instance_count * LEVELS * shadows.len() as u32;
-        let walks = 0..walk_bound(moved, faces).min(WALKS.into()) as u32 * 64;
-        let entries_moved = 0..moved.len() as u32 * LEVELS * shadows.len() as u32;
-        let remembered = 0..if fresh {
-            geometry.instance_count
-        } else {
-            moving.len() as u32
-        };
+        let entries = 0..pass.shadows * LEVELS * TILES * TILES;
+        let pool_pages = 0..pass.pool_pages;
+        let texels = 0..pass.pool_pages * PAGE * PAGE;
+        let casting = 0..geometry.instance_count * LEVELS * pass.shadows;
+        let walks = 0..walk_bound(&pass.moved, pass.faces).min(WALKS.into()) as u32 * 64;
+        let entries_moved = 0..pass.moved.len() as u32 * LEVELS * pass.shadows;
+        let remembered = 0..pass.remembered;
         let thread = 0..1;
-        self.mark.record(cb, &[pixels], push);
         barrier(d, cb, computed);
         self.count.record(cb, std::slice::from_ref(&entries), push);
         barrier(d, cb, computed);
@@ -697,9 +821,9 @@ impl Shadows {
             .dst_stage_mask(vk::PipelineStageFlags2::HOST)
             .dst_access_mask(vk::AccessFlags2::HOST_READ);
         barrier(d, cb, to_host);
-        commands.mark(SPANS[0])?;
+        mark(SPANS[0])?;
         self.draw(cb, geometry, 0, offset_of!(State, page_draws));
-        commands.mark(SPANS[1])?;
+        mark(SPANS[1])?;
         let pages_drawn = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -707,7 +831,7 @@ impl Shadows {
             .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ);
         barrier(d, cb, pages_drawn);
         self.copy.record(cb, &[texels], push);
-        commands.mark(SPANS[2])?;
+        mark(SPANS[2])?;
         let copied = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -717,7 +841,7 @@ impl Shadows {
             );
         barrier(d, cb, copied);
         self.draw(cb, geometry, CAPACITY, offset_of!(State, live_draws));
-        commands.mark(SPANS[3])?;
+        mark(SPANS[3])?;
         let drawn = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -822,8 +946,8 @@ impl Shadows {
                 format!("the farthest {n} of their {levels} levels drop a LOD")
             };
             eprintln!(
-                "pika: warning: shadows want {wanted} pages and pika:shadowPool holds {pages}; \
-                 {consequence}"
+                "pika: warning: shadows want {wanted} pages and {} holds {pages}; {consequence}",
+                self.named
             );
         }
         if past > 0 && !self.warned[1] {

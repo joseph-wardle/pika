@@ -160,12 +160,13 @@ pub struct Sun {
     pub illuminance: [f32; 3],
 }
 
-/// The store's lights that shine, then `sun`, and the ones that cast shadows. A store with no
-/// lights draws black, since a headlight is the host's job.
-pub fn gather(store: &Store, sun: Option<Sun>) -> (Vec<Light>, Vec<Caster>) {
+/// The store's lights that shine, then `sun`, the ones that cast shadows, and each light's id. A
+/// store with no lights draws black, since a headlight is the host's job.
+pub fn gather(store: &Store, sun: Option<Sun>) -> (Vec<Light>, Vec<Caster>, Vec<u64>) {
     let links = Links::new(store);
     let mut lights = Vec::new();
     let mut casters = Vec::new();
+    let mut ids = Vec::new();
     for (&id, l) in store.lights() {
         let Some(resolved) = resolve(l) else {
             continue;
@@ -182,6 +183,7 @@ pub fn gather(store: &Store, sun: Option<Sun>) -> (Vec<Light>, Vec<Caster>) {
             link: link.light,
             ..resolved
         });
+        ids.push(id);
     }
     if let Some((sun, dome)) = sun.and_then(|s| Some((s, store.lights().get(&s.dome)?))) {
         let link = links.light(dome);
@@ -198,8 +200,9 @@ pub fn gather(store: &Store, sun: Option<Sun>) -> (Vec<Light>, Vec<Caster>) {
             link: link.light,
             ..Light::distant(sun.direction, sun.illuminance)
         });
+        ids.push(sun.dome);
     }
-    (lights, casters)
+    (lights, casters, ids)
 }
 
 /// `None` until Hydra has synced the light's params and transform, and also while it's hidden

@@ -40,7 +40,8 @@ struct Push
     Sums *sums;
     Probe *probes;
     // The surfels' light this step.
-    Irradiance *light;
+    Irradiance *gathered;
+    Unbounced *unbounced;
 };
 
 [[vk::push_constant]]
@@ -142,7 +143,7 @@ void sky(uint3 thread : SV_DispatchThreadID)
         {
             uint m = nearest[w];
             if (m != NONE)
-                bounce[w] = leaving(push.surfels[m], push.light[m], -way[w]);
+                bounce[w] = leaving(push.surfels[m], push.unbounced[m], push.gathered[m], -way[w]);
         }
         for (uint c = 0; c < 3; c++)
         {

@@ -134,6 +134,7 @@ pub fn surface(dir: &Path) -> Result<Compiled, String> {
     let version = version()?;
     let drawn = [
         "frame.slang",
+        "light.slang",
         "vertex.slang",
         "view.slang",
         "geometry.slang",

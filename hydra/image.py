@@ -47,8 +47,9 @@ POOLED = {"receding": 1}
 CACHED = {"moving": True, "lamps": False}
 # Drawn twice, bit for bit.
 REPEATED = {"receding"}
-# A render is a Houdini process of about 1 GB with a few busy threads.
-RENDERS = 8
+# A render is a Houdini process of about 1 GB with a few busy threads, and a Pika session of up to
+# about 1.5 GB of video memory, which eight beside the engine and film checks overrun on 16 GB.
+RENDERS = 6
 # A reference process holds up to 1.4 GB (Houdini 22's hython), beside check.sh's other renders.
 REFERENCES = 8
 # Pika's pixel filter (src/film.rs).
@@ -1243,15 +1244,44 @@ OPENS = {}
 Probes = collections.namedtuple("Probes", "origin cell cells points valid l1 bounce")
 
 
-def baked(path, frames):
+def baked(path, frames, relit):
     """The bake that shaded each of `frames` frames in a PIKA_PROBES file, its L1 visibility and
     bounce rounded to half precision as Pika stores them, or None before any. A static mesh moved
-    at a frame bakes again, so the kth bake shades the kth frame, the last any after."""
+    at a frame bakes again, so the kth bake shades the kth frame, the last any after. A lamp
+    changed at a frame in `relit` bakes twice, without it and then with it again."""
     with open(path) as f:
         bakes = [bake(path, b) for b in f.read().split("bake ")[1:]]
-    if len(bakes) > frames:
-        raise ValueError(f"{path}: {len(bakes)} bakes for {frames} frames")
-    return [bakes[min(k, len(bakes) - 1)] if bakes else None for k in range(frames)]
+    shading, k = [], -1
+    for frame in range(frames):
+        k += 2 if frame in relit else 1
+        shading.append(bakes[min(k, len(bakes) - 1)] if bakes else None)
+    if len(bakes) > k + 1:
+        raise ValueError(f"{path}: {len(bakes)} bakes for {frames} frames, {len(relit)} relit")
+    return shading
+
+
+def relit(stage, shown, host, lit):
+    """The indices of the frames in `shown` at which a lamp changes: a light other than a dome, the
+    sun lifted from a dome, or with no lights and `lit`, the host's camera light, which the camera
+    carries."""
+    lights = [p for p in stage.Traverse() if p.HasAPI(UsdLux.LightAPI)]
+    lamps = [p for p in lights if not p.IsA(UsdLux.DomeLight)]
+    if lit and not lights:
+        lamps = [stage.GetPrimAtPath("/camera")]
+
+    def state(prim, t):
+        world = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(t)
+        return [a.Get(t) for a in prim.GetAttributes()] + [world]
+
+    def sun(t):
+        sky = dome(stage, t, host)
+        return sky and sky.sun
+
+    def moved(a, b):
+        return a and b and not all(np.array_equal(x, y) for x, y in zip(a, b))
+    return {k for k in range(1, len(shown))
+            if any(state(p, shown[k - 1]) != state(p, shown[k]) for p in lamps)
+            or moved(sun(shown[k - 1]), sun(shown[k]))}
 
 
 def bake(path, text):
@@ -2158,9 +2188,9 @@ def references(scene, width, height, host, log):
     """`log` is the render's, beside which its probes lie."""
     stage = Usd.Stage.Open(scene)
     shown = times(stage)
-    bakes = baked(log.replace(".log", ".probes"), len(shown))
     name = os.path.splitext(os.path.basename(scene))[0]
     lowered, lit, thin = name in BUDGET, name in CAMERA_LIT, name in THIN
+    bakes = baked(log.replace(".log", ".probes"), len(shown), relit(stage, shown, host, lit))
     controls = [c for c in CONTROLS if c != "frame 1's reference"]
     out = {}
     for t, probes in zip(shown, bakes):

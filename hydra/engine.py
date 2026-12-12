@@ -2,7 +2,7 @@
 
     python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
         <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda> <sealed.usda> \
-        <holed.usda> <glowing.usda>
+        <holed.usda> <glowing.usda> <sphere.usda> <rooms.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -19,7 +19,7 @@ from PySide6.QtCore import QSize
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat
 from PySide6.QtOpenGL import QOpenGLFramebufferObject
 from PySide6.QtWidgets import QApplication
-from pxr import Gf, Usd, UsdGeom, UsdImagingGL, UsdLux, UsdShade
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdImagingGL, UsdLux, UsdShade
 
 SIZE = 64
 # Seconds a material's build may take before the check gives up.
@@ -45,6 +45,20 @@ ALBEDO = 0.8
 # Of the glowing box's bounced light: the lists let a few rays out at its edges, and the probes
 # gather over the second pass while the surfels still converge.
 BOUNCED = 0.1
+# src/light.rs THRESHOLD: a lamp's illuminance less it, so the light ends at its reach.
+THRESHOLD = 0.01
+# Of the sphere's lamp's bounce, as a share of the same sphere's bounce glowing with no lamp, so
+# propagation's losses over the facets, which the glowing box checks, cancel.
+LAMPED = 0.05
+# Of a lamp's bounced light linked away from every wall, as a share of its bounce.
+UNLINKED = 0.01
+# Of the lamp's bounce in its own room, the share the room behind a wall may gather. It gathers
+# 0.003, and 0.16 through a doorway or with the lamp's shadows off.
+WALLED = 0.01
+# The sphere's lamp's intensity once changed, and how near its relit bounce must come to a fresh
+# session's at it.
+DIMMED = 20
+RELIT = 1e-3
 # src/grid.rs STEPS, a bake's steps.
 STEPS = 128
 # src/grid.rs PAUSED and MOVING, a bake's GPU budget a frame, in ms.
@@ -368,11 +382,13 @@ def dark(sealed, holed, fbo):
     print(f"engine: the sealed box is {level:.2f} of 255 inside, the holed one {lit:.2f}")
 
 
-def baked(path, fbo):
-    """A fresh session's probes, as PIKA_PROBES writes them."""
+def baked(path, fbo, edit=None):
+    """A fresh session's probes, as PIKA_PROBES writes them, with `edit(stage)` made first."""
     with tempfile.NamedTemporaryFile(suffix=".probes") as f:
         os.environ["PIKA_PROBES"] = f.name
         engine, stage, params = scene(path)
+        if edit:
+            edit(stage)
         converge(engine, stage, params, fbo)
         del engine
         del os.environ["PIKA_PROBES"]
@@ -382,13 +398,10 @@ def baked(path, fbo):
 def glows(glowing, fbo):
     """The probes inside a closed box whose walls glow gather their light bounced to E/(1 − ρ),
     where one bounce gives E(1 + ρ)."""
-    rows = baked(glowing, fbo).decode().split("bake ")[-1].strip().split("\n")[1:]
-    probes = [[float(v) for v in r.split()] for r in rows]
-    inside = [p for p in probes if p[3] and all(0 < x < 1 for x in p[:3])]
+    inside = valid(baked(glowing, fbo), lambda p: all(0 < x < 1 for x in p))
     if not inside:
         sys.exit("engine: the glowing box baked no valid probes inside it")
-    # Grey, so red's mean stands for all three.
-    bounced = sum(p[8] for p in inside) / len(inside)
+    bounced = mean_bounce(inside)
     expected, once = GLOW / (1 - ALBEDO), GLOW * (1 + ALBEDO)
     if abs(bounced / expected - 1) > BOUNCED:
         sys.exit(f"engine: the glowing box's probes gather {bounced:.3f}, not {expected:.3f}")
@@ -396,6 +409,178 @@ def glows(glowing, fbo):
         sys.exit(f"engine: the control failed: one bounce, {once:.3f}, reads as {expected:.3f}")
     print(f"engine: the glowing box's {len(inside)} probes gather {bounced:.3f}, {expected:.3f} "
           f"expected and {once:.3f} after one bounce")
+
+
+def valid(probes, within):
+    """The last bake's valid probes whose position is `within`."""
+    rows = probes.decode().split("bake ")[-1].strip().split("\n")[1:]
+    return [p for p in ([float(v) for v in r.split()] for r in rows) if p[3] and within(p[:3])]
+
+
+def mean_bounce(probes):
+    """Their bounce's mean L0 in red, which stands for all three in a grey scene."""
+    return sum(p[8] for p in probes) / len(probes)
+
+
+def area(mesh):
+    """Of its faces, each a fan from its first point."""
+    points = [Gf.Vec3d(p) for p in mesh.GetPointsAttr().Get()]
+    indices, total, first = mesh.GetFaceVertexIndicesAttr().Get(), 0, 0
+    for count in mesh.GetFaceVertexCountsAttr().Get():
+        face = [points[i] for i in indices[first:first + count]]
+        first += count
+        total += sum(Gf.Cross(b - face[0], c - face[0]).GetLength() / 2
+                     for b, c in zip(face[1:], face[2:]))
+    return total
+
+
+def unlink(stage):
+    """The lamp linked to the walls' material alone, so it lights no mesh."""
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        link = UsdLux.LightAPI(stage.GetPrimAtPath("/world/lamp")).GetLightLinkCollectionAPI()
+        link.CreateIncludeRootAttr(False)
+        link.CreateIncludesRel().AddTarget("/world/wall")
+
+
+def glowing(stage):
+    """The walls glowing as the glowing box's do, and the lamp black."""
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        surface = UsdShade.Shader.Get(stage, "/world/wall/surface")
+        surface.CreateInput("emission", Sdf.ValueTypeNames.Float).Set(GLOW)
+        surface.CreateInput("emission_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1))
+        UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp")).GetIntensityAttr().Set(0)
+
+
+def lamp_bounces(sphere, fbo):
+    """The probes inside a closed sphere round a lamp of power Φ gather its light bounced to
+    ρΦ/(πA(1 − ρ)), as large a share of it as the same sphere glowing gathers of E/(1 − ρ). One
+    bounce gives ρΦ/(πA), and a lamp linked away none."""
+    stage = Usd.Stage.Open(sphere)
+    walls = area(UsdGeom.Mesh(stage.GetPrimAtPath("/world/sphere")))
+    # Lux at unit distance: normalized, the radiance spreads over the area 4πr², and a sphere of
+    # radius r gives πr² of it. THRESHOLD comes off each wall's illuminance, all but face on.
+    lux = UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp")).GetIntensityAttr().Get() / 4
+    once = ALBEDO * (4 * math.pi * lux - THRESHOLD * walls) / (math.pi * walls)
+    expected = once / (1 - ALBEDO)
+    inside = valid(baked(sphere, fbo), centred)
+    if not inside:
+        sys.exit("engine: the sphere baked no valid probes inside it")
+    bounced = mean_bounce(inside)
+    share = mean_bounce(valid(baked(sphere, fbo, glowing), centred)) / (GLOW / (1 - ALBEDO))
+    if abs(bounced / (share * expected) - 1) > LAMPED:
+        sys.exit(f"engine: the sphere's probes gather {bounced:.3f} of its lamp, not {share:.3f} "
+                 f"of {expected:.3f} as when glowing")
+    if abs(bounced / (share * once) - 1) <= LAMPED:
+        sys.exit(f"engine: the control failed: the lamp's bounce reads as one bounce, {once:.3f}")
+    unlinked = mean_bounce(valid(baked(sphere, fbo, unlink), centred))
+    if unlinked > UNLINKED * expected:
+        sys.exit(f"engine: the sphere's lamp, linked away, still bounces {unlinked:.3f}")
+    print(f"engine: the sphere's {len(inside)} probes gather {bounced:.3f} of its lamp, {share:.3f} "
+          f"of {expected:.3f} as when glowing, {once:.3f} after one bounce and {unlinked:.3f} "
+          "linked away")
+
+
+def doorway(stage):
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        stage.GetPrimAtPath("/world/door").SetActive(False)
+
+
+def unshadowed(stage):
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        UsdLux.ShadowAPI.Apply(stage.GetPrimAtPath("/world/lamp")).CreateShadowEnableAttr(False)
+
+
+def walled(rooms, fbo, edit=None):
+    """The share of the lamp's bounce in the first room that the second gathers."""
+    probes = baked(rooms, fbo, edit)
+
+    def room(lo):
+        return mean_bounce(valid(probes, lambda p: lo < p[0] < lo + 1
+                                 and all(0 < x < 1 for x in p[1:])))
+    return room(1) / room(0)
+
+
+def walls_hold(rooms, fbo):
+    """A wall keeps a lamp's bounce in its room, which a doorway or the lamp's shadows off
+    let through."""
+    for name, edit in (("a doorway", doorway), ("the lamp's shadows off", unshadowed)):
+        leak = walled(rooms, fbo, edit)
+        if leak <= WALLED:
+            sys.exit(f"engine: the control failed: with {name}, the room behind the wall gathers "
+                     f"{leak:.4f} of the lamp's bounce")
+        print(f"engine: with {name}, the room behind the wall gathers {leak:.4f} of the lamp's "
+              "bounce")
+    leak = walled(rooms, fbo)
+    if leak > WALLED:
+        sys.exit(f"engine: the room behind the wall gathers {leak:.4f} of the lamp's bounce, not "
+                 f"under {WALLED}")
+    print(f"engine: the room behind the wall gathers {leak:.4f} of the lamp's bounce")
+
+
+def bakes(probes):
+    """Each bake in a PIKA_PROBES file, as `valid` reads it."""
+    return [b"bake " + b for b in probes.split(b"bake ")[1:]]
+
+
+def centred(p):
+    return sum(x * x for x in p) < 0.8 ** 2
+
+
+def dimmed(stage):
+    UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp")).GetIntensityAttr().Set(DIMMED)
+
+
+def relights(sphere, fbo):
+    """A lamp changed once leaves the bake, and rejoins it once the bake without it lands, from
+    the same capture, bouncing as in a fresh session. Changed each frame, it stays out, and the bake
+    without it lands once and stays until the lamp holds still and rejoins."""
+    expected = mean_bounce(valid(baked(sphere, fbo, dimmed), centred))
+    with tempfile.NamedTemporaryFile(suffix=".probes") as f:
+        os.environ["PIKA_PROBES"] = f.name
+        engine, stage, params = scene(sphere)
+        del os.environ["PIKA_PROBES"]
+
+        def landed():
+            with open(f.name, "rb") as probes:
+                return [mean_bounce(valid(b, centred)) for b in bakes(probes.read())]
+        converge(engine, stage, params, fbo)
+        lit = landed()[0]
+        if abs(lit / expected - 1) <= RELIT:
+            sys.exit(f"engine: the control failed: the lamp bounces {lit:.4f} before it changes")
+        dimmed(stage)
+        converge(engine, stage, params, fbo)
+        once = landed()
+        if len(once) != 3 or once[1] > UNLINKED * lit or abs(once[2] / expected - 1) > RELIT:
+            sys.exit(f"engine: the lamp changed once baked {once}, not {lit:.4f}, then none and "
+                     f"{expected:.4f}")
+        intensity = UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp")).GetIntensityAttr()
+        deadline = time.monotonic() + PATIENCE
+        changes = 0
+        while len(landed()) < 4:
+            changes += 1
+            intensity.Set(DIMMED + changes % 2 + 1)
+            frame(engine, stage, params, fbo)
+            if time.monotonic() > deadline:
+                sys.exit(f"engine: the bake without a lamp changed each frame did not land in "
+                         f"{PATIENCE} s")
+        for _ in range(STILL):
+            changes += 1
+            intensity.Set(DIMMED + changes % 2 + 1)
+            frame(engine, stage, params, fbo)
+        changing = landed()
+        if len(changing) != 4 or changing[3] > UNLINKED * lit or engine.IsConverged():
+            sys.exit(f"engine: the lamp changed each frame baked {changing[3:]}, not one bake "
+                     "without it that stays")
+        dimmed(stage)
+        converge(engine, stage, params, fbo)
+        still = landed()
+        captured = engine.GetRenderStats()["captured"]
+    if len(still) != 5 or abs(still[4] / expected - 1) > RELIT or captured != 1:
+        sys.exit(f"engine: the lamp held still baked {still[4:]} from {captured:.0f} captures, "
+                 f"not {expected:.4f} from 1")
+    print(f"engine: the lamp changed once baked none then {once[2]:.4f}, {expected:.4f} fresh, "
+          f"changed each frame for {changes} frames baked none once, then held still baked "
+          f"{still[4]:.4f}, all from 1 capture")
 
 
 def repeats(partitions, fbo):
@@ -476,7 +661,7 @@ def slices(partitions, fbo):
 
 
 def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed,
-         glowing):
+         glowing, sphere, rooms):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -568,11 +753,14 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     sees(box, lidless, partitions, fbo)
     dark(sealed, holed, fbo)
     glows(glowing, fbo)
+    lamp_bounces(sphere, fbo)
+    walls_hold(rooms, fbo)
+    relights(sphere, fbo)
     repeats(partitions, fbo)
     slices(partitions, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 14:
+    if len(sys.argv) != 16:
         sys.exit(__doc__)
     main(*sys.argv[1:])

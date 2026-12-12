@@ -13,6 +13,8 @@ struct Surfel
     // Red and green, then blue and 0, at half precision.
     uint2 albedo;
     uint2 emission;
+    // Its place among the captured meshes, whose light links it takes.
+    uint mesh;
 };
 
 // src/surfel.rs mirrors it.
@@ -45,11 +47,19 @@ struct Irradiance
     uint2 back;
 };
 
-// From the side facing `toward`, everything being two-sided.
-float3 leaving(Surfel f, Irradiance e, float3 toward)
+// Each side's light before any bounce, its emission and the lamps', as `albedo` is packed.
+struct Unbounced
 {
-    uint2 side = dot(f.normal, toward) >= 0 ? e.front : e.back;
-    return unpacked(f.emission).rgb + unpacked(f.albedo).rgb * unpacked(side).rgb;
+    uint2 front;
+    uint2 back;
+};
+
+// From the side facing `toward`, everything being two-sided.
+float3 leaving(Surfel f, Unbounced u, Irradiance e, float3 toward)
+{
+    bool front = dot(f.normal, toward) >= 0;
+    float3 own = unpacked(front ? u.front : u.back).rgb;
+    return own + unpacked(f.albedo).rgb * unpacked(front ? e.front : e.back).rgb;
 }
 
 // Surfel i at p before j at q: along the direction, then by position, so ties don't follow the
