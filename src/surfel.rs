@@ -15,6 +15,7 @@ use crate::link::Links;
 use crate::need::Footprint;
 use crate::shade::Shade;
 use crate::shadow::{Eye, Shadows};
+use crate::sort::{self, Sort};
 use crate::store::Store;
 
 /// Must match `Surfel` in `shaders/square.slang`.
@@ -139,6 +140,7 @@ impl Surfels {
     pub fn new(
         device: &gpu::Device,
         lists: &[u32],
+        sort: &[u32],
         bounce: &[u32],
         shadow: &[u32],
     ) -> Result<Self, String> {
@@ -166,7 +168,7 @@ impl Surfels {
             held: 0,
             captured: 0,
             warned: false,
-            lists: Lists::new(device, lists)?,
+            lists: Lists::new(device, lists, sort)?,
             unlit: gpu::Compute::new(device, bounce, c"unlit", size_of::<BouncePush>())?,
             lit: gpu::Compute::new(device, bounce, c"lit", size_of::<BouncePush>())?,
             propagate: gpu::Compute::new(device, bounce, c"propagate", size_of::<BouncePush>())?,
@@ -620,7 +622,7 @@ struct ListPush {
     surfels: vk::DeviceAddress,
     counts: vk::DeviceAddress,
     starts: vk::DeviceAddress,
-    slots: vk::DeviceAddress,
+    keys: vk::DeviceAddress,
     members: vk::DeviceAddress,
     links: vk::DeviceAddress,
 }
@@ -642,13 +644,18 @@ pub struct Listed {
     pub held: u32,
     /// Each list's first member, with the total after the last list.
     pub starts: vk::DeviceAddress,
+    /// Each member's list then distance along the direction, as `shaders/lists.slang` orders them.
+    pub keys: vk::DeviceAddress,
     pub members: vk::DeviceAddress,
 }
 
 struct ListBuffers {
+    held: u32,
     starts: Buffer,
-    slots: Buffer,
-    members: Buffer,
+    /// The keys and members as counted, then as sorted.
+    keys: [Buffer; 2],
+    members: [Buffer; 2],
+    table: Buffer,
     links: Buffer,
 }
 
@@ -658,27 +665,28 @@ pub struct Lists {
     device: ash::Device,
     count: gpu::Compute,
     scan: gpu::Compute,
-    fill: gpu::Compute,
+    sort: Sort,
     link: gpu::Compute,
-    /// Allocated by the first lists, as the reserve is.
+    /// Sized to the surfels held, and grown when a capture holds more.
     buffers: Option<ListBuffers>,
 }
 
 impl Lists {
-    pub fn new(device: &gpu::Device, spirv: &[u32]) -> Result<Self, String> {
+    pub fn new(device: &gpu::Device, spirv: &[u32], sort: &[u32]) -> Result<Self, String> {
         let compute = |name| gpu::Compute::new(device, spirv, name, size_of::<ListPush>());
         Ok(Self {
             device: device.raw.clone(),
             count: compute(c"count")?,
             scan: compute(c"scan")?,
-            fill: compute(c"fill")?,
+            sort: Sort::new(device, sort)?,
             link: compute(c"link")?,
             buffers: None,
         })
     }
 
     /// Records the lists of the first `held` surfels at `surfels`, at most `RESERVE`, outside a
-    /// render pass. The caller orders reads after.
+    /// render pass, with no GPU work pending on a larger `held` than the last. The caller orders
+    /// reads after.
     pub fn record(
         &mut self,
         device: &gpu::Device,
@@ -688,29 +696,36 @@ impl Lists {
         along: &Along,
     ) -> Result<Listed, String> {
         let b = match &mut self.buffers {
-            Some(b) => b,
+            Some(b) if b.held >= held => b,
             slot => {
+                // Freed first, so the old and new never take memory together.
+                *slot = None;
+                let size = held.max(1);
                 let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
                 let per_surfel =
-                    |bytes: u64| Buffer::device_local(device, RESERVE as u64 * bytes, storage);
+                    |bytes: u64| Buffer::device_local(device, size as u64 * bytes, storage);
                 let starts = (ACROSS * ACROSS + 1) as u64 * 4;
                 let filled = storage | vk::BufferUsageFlags::TRANSFER_DST;
                 let copied = storage | vk::BufferUsageFlags::TRANSFER_SRC;
+                let table = sort::table_bytes(size);
                 slot.insert(ListBuffers {
+                    held: size,
                     starts: Buffer::device_local(device, starts, filled)?,
-                    slots: per_surfel(4)?,
-                    members: per_surfel(4)?,
-                    links: Buffer::device_local(device, RESERVE as u64 * 8, copied)?,
+                    keys: [per_surfel(8)?, per_surfel(8)?],
+                    members: [per_surfel(4)?, per_surfel(4)?],
+                    table: Buffer::device_local(device, table, storage)?,
+                    links: Buffer::device_local(device, size as u64 * 8, copied)?,
                 })
             }
         };
         let square = square(along);
-        let listed = Listed {
+        let mut listed = Listed {
             square,
             surfels,
             held,
             starts: b.starts.address,
-            members: b.members.address,
+            keys: b.keys[0].address,
+            members: b.members[0].address,
         };
         let push = |first, count, stride| push(b, &listed, first, count, stride);
         let surfels = 0..held;
@@ -735,8 +750,16 @@ impl Lists {
         self.count.record(cb, std::slice::from_ref(&surfels), push);
         barrier(&self.device, cb);
         self.scan.record(cb, &[lanes], push);
-        barrier(&self.device, cb);
-        self.fill.record(cb, &[surfels], push);
+        let pairs = sort::Pairs {
+            keys: b.keys.each_ref().map(|k| k.address),
+            values: b.members.each_ref().map(|m| m.address),
+            table: b.table.address,
+        };
+        let lists = square.side * square.side;
+        let bits = 32 + (u32::BITS - (lists - 1).leading_zeros());
+        let sorted = self.sort.record(cb, &pairs, held, bits);
+        listed.keys = pairs.keys[sorted];
+        listed.members = pairs.values[sorted];
         Ok(listed)
     }
 
@@ -759,7 +782,8 @@ impl Lists {
     pub fn memory(&self) -> gpu::Memory {
         let mut memory = gpu::Memory::default();
         for b in self.buffers.iter() {
-            for buffer in [&b.starts, &b.slots, &b.members, &b.links] {
+            let pairs = b.keys.iter().chain(&b.members);
+            for buffer in [&b.starts, &b.table, &b.links].into_iter().chain(pairs) {
                 memory += buffer.memory();
             }
         }
@@ -777,8 +801,8 @@ fn push(b: &ListBuffers, listed: &Listed, first: u32, count: u32, stride: u32) -
         surfels: listed.surfels,
         counts: b.starts.address,
         starts: b.starts.address,
-        slots: b.slots.address,
-        members: b.members.address,
+        keys: listed.keys,
+        members: listed.members,
         links: b.links.address,
     }
 }

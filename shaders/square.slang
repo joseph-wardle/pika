@@ -62,14 +62,9 @@ float3 leaving(Surfel f, Unbounced u, Irradiance e, float3 toward)
     return own + unpacked(f.albedo).rgb * unpacked(front ? e.front : e.back).rgb;
 }
 
-// Surfel i at p before j at q: along the direction, then by position, so ties don't follow the
-// capture's order.
-bool before(float3 p, uint i, float3 q, uint j, float3 direction)
+// Surfel i at p before j at q, level along the direction.
+bool tied_before(float3 p, uint i, float3 q, uint j)
 {
-    float s = dot(p, direction);
-    float t = dot(q, direction);
-    if (s != t)
-        return s < t;
     if (p.x != q.x)
         return p.x < q.x;
     if (p.y != q.y)
@@ -78,3 +73,15 @@ bool before(float3 p, uint i, float3 q, uint j, float3 direction)
         return p.z < q.z;
     return i < j;
 }
+
+// Surfel i at p before j at q: along the direction, then by position, so ties don't follow the
+// capture's order.
+bool before(float3 p, uint i, float3 q, uint j, float3 direction)
+{
+    float s = dot(p, direction);
+    float t = dot(q, direction);
+    if (s != t)
+        return s < t;
+    return tied_before(p, i, q, j);
+}
+
