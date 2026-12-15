@@ -262,10 +262,14 @@ void count(uint3 thread : SV_DispatchThreadID)
         uint j = k / (LEVELS * TILEMAP);
         uint e = k % (LEVELS * TILEMAP);
         Shadow *s = p->shadows + j;
+        uint top = s->levels - 1;
+        // A soft shadow's ray toward the light crosses tiles no pixel reads, so the coarsest stay.
+        uint n = tiles_across(s, top);
+        if (!distant(s) && e >= start(s, top) && e - start(s, top) < s->faces * n * n)
+            flags(j)[e].or(MARK);
         if (e >= start(s, s->levels) || (flags(j)[e].load() & MARK) == 0)
             continue;
         Tile t = tile_of(s, e);
-        uint top = s->levels - 1;
         p->state->marked[top * LEVELS + t.level].increment();
         if (t.level == top)
             continue;
