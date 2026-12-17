@@ -171,7 +171,6 @@ bool hidden(Shadow *s, float3 q, float3 nq, float w, out float caster, out float
 // the light than the ray. Halving the gap from the last step before it tells the two apart.
 float soft_local(Shadow *s, float3 start, float3 end, float3 nq, float w, float jitter)
 {
-    // Nothing is drawn inside near.
     float3 before = end;
     bool open = true;
     for (uint k = 0; k <= STEPS; k++)
@@ -203,8 +202,8 @@ float soft_local(Shadow *s, float3 start, float3 end, float3 nq, float w, float 
             else
                 b = m;
         }
-        // Along the light's line through a, as no one face sees every caster square on. A caster
-        // may turn up to 70 degrees from facing the light.
+        // Along the light's line through a, as no face sees every caster square on. 3 allows a
+        // caster turned 70 degrees from the light.
         float3 line = normalize(a);
         float along = dot(b, line);
         if (caster * length(a) / on_face(face_of(a), a).z + 3 * (texel + length(b - line * along)) >=
