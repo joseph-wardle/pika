@@ -113,38 +113,102 @@ Lights lights_at(float3 P, int link)
     return lights;
 }
 
-float2 from_light(Shadow *s, float3 q, float depth, float caster)
-{
-    if (distant(s))
-        return float2(depth, caster) / length(s->light_space[2].xyz);
-    float d = length(q);
-    return float2(d, d * caster / max(depth, 1e-30));
-}
-
 // Fewer misses contact shadows, an error no history averages away.
 static const uint STEPS = 6;
+static const uint HALVINGS = 4;
+
+// Steps close in toward P, where a near caster's penumbra is narrow.
+float3 step_at(float3 start, float3 end, uint k, float jitter)
+{
+    float a = 1 - (k + jitter) / STEPS;
+    return lerp(start, end, k == STEPS ? 0.0 : a * a);
+}
 
 // The map is drawn from the light's centre, so a ray to another point may pass under a caster's
 // edge. A step too long to tell counts as meeting it.
-float soft(Shadow *s, float3 start, float3 end, float3 nq, float w, float jitter)
+float soft_distant(Shadow *s, float3 start, float3 end, float3 nq, float w, float jitter)
 {
+    float span = rcp(length(s->light_space[2].xyz));
     float2 before = float2(-1e30, 0);
     for (uint k = 0; k <= STEPS; k++)
     {
-        // Steps close in toward P, where a near caster's penumbra is narrow.
-        float a = 1 - (k + jitter) / STEPS;
-        float3 q = lerp(start, end, k == STEPS ? 0.0 : a * a);
+        float3 q = step_at(start, end, k, jitter);
         uint caster;
         float depth;
         float texel;
         if (!lookup(s, q, nq, w, caster, depth, texel) || caster == EMPTY)
             continue;
-        float2 d = from_light(s, q, depth, asfloat(caster));
+        float2 d = float2(depth, asfloat(caster)) * span;
         bool crossed = before.x <= d.y + texel ||
                        (before.x <= before.y && before.y - d.y <= d.x - before.x + texel);
         if (d.x > d.y && crossed)
             return 0.0;
         before = d;
+    }
+    return 1.0;
+}
+
+// Past a caster, a ray to the light's edge stays behind it over a span in proportion to its
+// distance, so steps share the log of the distance to the light's centre.
+float3 step_toward(float3 start, float3 end, uint k, float jitter)
+{
+    float ratio = clamp(length(end) / max(length(start), 1e-30), 1e-6, 1.0);
+    float a = k == STEPS ? 0.0 : 1 - (k + jitter) / STEPS;
+    float t = ratio > 0.9999 ? a : (1 - pow(ratio, a)) / (1 - ratio);
+    return lerp(start, end, t);
+}
+
+bool hidden(Shadow *s, float3 q, float3 nq, float w, out float caster, out float texel)
+{
+    uint c;
+    float depth;
+    bool behind = lookup(s, q, nq, w, c, depth, texel) && c != EMPTY && asfloat(c) < depth;
+    caster = asfloat(c);
+    return behind;
+}
+
+// Where the ray goes behind a caster, it passes through it, or under its edge, which lies nearer
+// the light than the ray. Halving the gap from the last step before it tells the two apart.
+float soft_local(Shadow *s, float3 start, float3 end, float3 nq, float w, float jitter)
+{
+    float3 before = end;
+    bool open = true;
+    for (uint k = 0; k <= STEPS; k++)
+    {
+        float3 a = step_toward(start, end, k, jitter);
+        float caster;
+        float texel;
+        if (!hidden(s, a, nq, w, caster, texel))
+        {
+            before = a;
+            open = true;
+            continue;
+        }
+        if (!open)
+            continue;
+        open = false;
+        float3 b = before;
+        for (uint i = 0; i < HALVINGS; i++)
+        {
+            float3 m = (a + b) * 0.5;
+            float c;
+            float t;
+            if (hidden(s, m, nq, w, c, t))
+            {
+                a = m;
+                caster = c;
+                texel = t;
+            }
+            else
+                b = m;
+        }
+        // Along the light's line through a, as no face sees every caster square on. 3 allows a
+        // caster turned 70 degrees from the light.
+        float3 line = normalize(a);
+        float along = dot(b, line);
+        if (caster * length(a) / on_face(face_of(a), a).z + 3 * (texel + length(b - line * along)) >=
+            along)
+            return 0.0;
     }
     return 1.0;
 }
@@ -204,19 +268,16 @@ float visibility(Light light, float3 P)
     float below = dot(v, n);
     if (below < 0.01 * length(v))
         e += n * (0.01 * length(v) - below);
-    float3 end;
     if (light.shape == DISTANT)
     {
         float3 r = to_light(s, e) - q;
-        end = q + r * (q.z / max(-r.z, 1e-30));
+        float3 end = q + r * (q.z / max(-r.z, 1e-30));
+        return soft_distant(s, q, end, nq, w, u.z);
     }
-    else
-    {
-        // To its near, inside which nothing is drawn.
-        float l = length(e - P);
-        end = to_light(s, P + (e - P) * max(l - s->near, 0) / l);
-    }
-    return soft(s, q, end, nq, w, u.z);
+    // To its near, inside which nothing is drawn.
+    float l = length(e - P);
+    float3 end = to_light(s, P + (e - P) * max(l - s->near, 0) / l);
+    return soft_local(s, q, end, nq, w, u.z);
 }
 
 // Set in load_surface(), which bake/generate.cpp calls before the light loop.

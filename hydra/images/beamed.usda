@@ -1,0 +1,52 @@
+#usda 1.0
+(
+    doc = """A clay wall 3 m from a rect light, a box beam 0.3 m in front of the light, as a window's frame stands before a light outside it. At frame 1 the beam hides the light's middle from the wall, whose penumbra sees its top and bottom; at frame 2 it is taller than the light, and the wall's middle lies in umbra."""
+    subLayers = [@settings.usda@]
+    startTimeCode = 1
+    endTimeCode = 2
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Camera "camera"
+{
+    float focalLength = 18
+    float horizontalAperture = 36
+    float verticalAperture = 20.25
+    float2 clippingRange = (0.1, 100)
+    double3 xformOp:translate = (0, 1.5, -0.8)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+
+def Mesh "wall"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(-3, -0.5, -3), (3, -0.5, -3), (3, 3.5, -3), (-3, 3.5, -3)]
+}
+
+def Mesh "beam"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+    int[] faceVertexIndices = [0, 1, 2, 3, 5, 4, 7, 6, 4, 0, 3, 7, 1, 5, 6, 2, 3, 2, 6, 7, 4, 5, 1, 0]
+    point3f[] points = [(-1.5, -0.25, 0.075), (1.5, -0.25, 0.075), (1.5, 0.25, 0.075), (-1.5, 0.25, 0.075), (-1.5, -0.25, -0.075), (1.5, -0.25, -0.075), (1.5, 0.25, -0.075), (-1.5, 0.25, -0.075)]
+    double3 xformOp:translate = (0, 1.5, -0.375)
+    # Turned off the axes, so no ray runs parallel to a face.
+    float3 xformOp:rotateXYZ = (0, 4, 0)
+    float3 xformOp:scale.timeSamples = {
+        1: (1, 1, 1),
+        2: (1, 6, 1),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:scale"]
+}
+
+def RectLight "window"
+{
+    float inputs:width = 1
+    float inputs:height = 1
+    float inputs:intensity = 40
+    double3 xformOp:translate = (0, 1.5, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
