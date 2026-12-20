@@ -1240,16 +1240,18 @@ def skylight(sky, n):
 OPEN_GRID = (np.stack(np.meshgrid(np.arange(32), np.arange(32)), -1).reshape(-1, 2) + 0.5) / 32
 # Open shares by what they are cast from, since most controls move no surface.
 OPENS = {}
-# `bounce` is red's, green's and blue's L1 a probe.
+# `bounce` is a probe's irradiance over π facing each texel of a folded square, in red, green and
+# blue.
 Probes = collections.namedtuple("Probes", "origin cell cells points valid l1 bounce")
+# shaders/view.slang BOUNCE_SIDE.
+BOUNCE_SIDE = 6
 
 
 def baked(path, frames, relit):
     """The bake that shaded each of `frames` frames in a PIKA_PROBES file, its L1 visibility and
-    bounce rounded to half precision as Pika stores them, or None before any or with no static
-    mesh. A static mesh moved at a frame bakes again, so the kth bake shades the kth frame, the
-    last any after. A lamp changed at a frame in `relit` bakes twice, without it and then with it
-    again."""
+    bounce rounded as Pika stores them, or None before any or with no static mesh. A static mesh
+    moved at a frame bakes again, so the kth bake shades the kth frame, the last any after. A lamp
+    changed at a frame in `relit` bakes twice, without it and then with it again."""
     with open(path) as f:
         bakes = [bake(path, b) for b in f.read().split("bake ")[1:]]
     shading, k = [], -1
@@ -1294,22 +1296,33 @@ def bake(path, text):
     cells = np.array(head[4:], int)
     if len(table) != cells.prod():
         raise ValueError(f"{path}: {len(table)} probes for {cells} cells")
-    half = table[:, 4:].astype(np.float16).astype(float)
-    return Probes(np.array(head[:3], float), float(head[3]), cells, table[:, :3], table[:, 3],
-                  half[:, :4], half[:, 4:].reshape(-1, 3, 4))
+    half = table[:, 4:8].astype(np.float16).astype(float)
+    # Past the bounce's mean, which hydra/engine.py reads.
+    facing = shared_exponent(table[:, 11:].reshape(-1, BOUNCE_SIDE ** 2, 3))
+    return Probes(np.array(head[:3], float), float(head[3]), cells, table[:, :3], table[:, 3], half,
+                  facing)
+
+
+def shared_exponent(c):
+    """Rounded as shaders/view.slang's shared_exponent stores it."""
+    c = np.clip(c, 0, 65408).astype(np.float32)
+    e = np.maximum(-16, np.floor(np.log2(np.maximum(c.max(-1), 1e-30)))) + 16
+    q = np.floor(c / np.exp2(e - 24)[..., None] + 0.5)
+    e += (q == 512).any(-1)
+    return np.floor(c / np.exp2(e - 24)[..., None] + 0.5) * np.exp2(e - 24)[..., None]
 
 
 def probed(probes, p, n, plane, control):
     """frame.slang's: L1 visibility and bounce from the 8 probes around each point, half a cell off
     its face."""
-    unseen = np.tile((1.0, 0.0, 0.0, 0.0), (len(p), 1)), np.zeros((len(p), 3, 4))
+    unseen = np.tile((1.0, 0.0, 0.0, 0.0), (len(p), 1)), np.zeros((len(p), BOUNCE_SIDE ** 2, 3))
     if probes is None or control == "the probes unseen":
         return unseen
     p = p + probes.cell / 2 * plane
     c = (p - probes.origin) / probes.cell - 0.5
     low = np.clip(np.floor(c).astype(int), 0, probes.cells - 2)
     f = np.clip(c - low, 0, 1)
-    total, sum, bounce = np.zeros(len(p)), np.zeros((len(p), 4)), np.zeros((len(p), 3, 4))
+    total, sum, bounce = np.zeros(len(p)), np.zeros((len(p), 4)), np.zeros_like(unseen[1])
     for i in range(8):
         o = np.array((i & 1, i >> 1 & 1, i >> 2 & 1))
         q = low + o
@@ -1328,19 +1341,40 @@ def probed(probes, p, n, plane, control):
     return v, np.where(seen[:, None, None], bounce / np.maximum(total, 1e-30)[:, None, None], 0)
 
 
-def lobe(l1, n):
-    """Over the cosine lobe about n, for one L1 a point or one a channel."""
-    n = n[:, None] if l1.ndim == 3 else n
-    return l1[..., 0] + 2 / 3 * (l1[..., 1:] * n).sum(-1)
-
-
 def lobe_visibility(v, n):
-    return np.clip(lobe(v, n), 0, 1)
+    """Over the cosine lobe about n, for L1 2/3 of the linear term."""
+    return np.clip(v[:, 0] + 2 / 3 * (v[:, 1:] * n).sum(-1), 0, 1)
+
+
+def folded(d):
+    """shaders/view.slang's: octahedral, +y at the centre, -y at the corners."""
+    d = d / np.abs(d).sum(-1, keepdims=True)
+    below = (1 - np.abs(d[:, [2, 0]])) * np.where(d[:, [0, 2]] >= 0, 1, -1)
+    return np.where(d[:, 1:2] >= 0, d[:, [0, 2]], below) * 0.5 + 0.5
+
+
+def folded_texel(side, t):
+    """shaders/view.slang's: one past an edge taken from across the fold."""
+    x, y = t[:, 0], t[:, 1]
+    out = (x < 0) | (x >= side)
+    x, y = np.where(out, np.clip(x, 0, side - 1), x), np.where(out, side - 1 - y, y)
+    out = (y < 0) | (y >= side)
+    x, y = np.where(out, side - 1 - x, x), np.where(out, np.clip(y, 0, side - 1), y)
+    return y * side + x
 
 
 def bounced(bounce, n):
-    """Its irradiance over π, per channel."""
-    return np.maximum(lobe(bounce, n), 0)
+    """Its irradiance over π facing n, per channel, between the four nearest texels."""
+    at = folded(n) * BOUNCE_SIDE - 0.5
+    t = np.floor(at).astype(int)
+    f = at - t
+    rows = np.arange(len(n))
+
+    def texel(dx, dy):
+        return bounce[rows, folded_texel(BOUNCE_SIDE, t + (dx, dy))]
+    a = texel(0, 0) + f[:, :1] * (texel(1, 0) - texel(0, 0))
+    b = texel(0, 1) + f[:, :1] * (texel(1, 1) - texel(0, 1))
+    return a + f[:, 1:] * (b - a)
 
 
 def blockers(p, face, own, polygons, world, reach):

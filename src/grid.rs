@@ -14,7 +14,7 @@ use crate::link::Links;
 use crate::store::{Instancer, Instancing, Store};
 use crate::surfel::{self, Lamps, Listed, Lit, Square, Surfels};
 
-/// At 32 bytes each, 2 MB.
+/// At 152 bytes each, 10 MB.
 const PROBES: u64 = 1 << 16;
 /// Directions a bake lists the surfels along, each sampled both ways, a hypothesis to measure.
 const DIRECTIONS: u32 = 64;
@@ -194,9 +194,11 @@ pub struct Constants {
 }
 
 /// `Sums` in `shaders/probe.slang`.
-const SUMS: u64 = 96;
+const SUMS: u64 = 64 + 12 * TEXELS as u64;
 /// `Probe` in `shaders/view.slang`.
-const PROBE: u64 = 32;
+const PROBE: u64 = 8 + 4 * TEXELS as u64;
+/// `BOUNCE_SIDE` squared in `shaders/view.slang`.
+const TEXELS: usize = 36;
 
 /// The steps a cell that `shaders/probe.slang` counts a probe's pushes in.
 const MOVE_STEPS: f32 = 65536.0;
@@ -206,8 +208,10 @@ struct Summed {
     l1: [f32; 4],
     moved: [f32; 3],
     valid: bool,
-    /// Red, green and blue.
-    bounce: [[f32; 4]; 3],
+    /// The bounce's mean, red, green and blue.
+    bounce: [f32; 3],
+    /// Its irradiance over π facing each texel's direction, before rounding.
+    facing: [[f32; 3]; TEXELS],
 }
 
 fn summed(read: &[u8], grid: Grid) -> impl Iterator<Item = Summed> + '_ {
@@ -233,7 +237,10 @@ fn summed(read: &[u8], grid: Grid) -> impl Iterator<Item = Summed> + '_ {
             l1: l1(0),
             moved: std::array::from_fn(|a| int(4 + a) / MOVE_STEPS * grid.cell / int(7).max(1.0)),
             valid: u32::from_ne_bytes(words[8]) <= DIRECTIONS,
-            bounce: [l1(12), l1(16), l1(20)],
+            bounce: [mean(12), mean(13), mean(14)],
+            facing: std::array::from_fn(|t| {
+                std::array::from_fn(|c| float(16 + 3 * t + c) * 2.0 / DIRECTIONS as f32)
+            }),
         }
     })
 }
@@ -511,8 +518,8 @@ impl Probes {
         true
     }
 
-    /// The bake just read: its grid, then each probe's position, 1 if valid, L1 visibility, and L1
-    /// bounce in red, green and blue, before rounding to half precision, for hydra/image.py.
+    /// The bake just read: its grid, then each probe's position, 1 if valid, L1 visibility, the
+    /// bounce's mean, and its irradiance facing each texel, before rounding, for hydra/image.py.
     pub fn text(&mut self) -> String {
         let Some(grid) = self.baked else {
             return String::new();
@@ -525,7 +532,8 @@ impl Probes {
             let [x, y, z] = std::array::from_fn(|a| f32::from_ne_bytes(at[a]) + probe.moved[a]);
             let valid = u8::from(probe.valid);
             text += &format!("{x} {y} {z} {valid}");
-            for c in probe.l1.iter().chain(probe.bounce.as_flattened()) {
+            let facing = probe.facing.as_flattened();
+            for c in probe.l1.iter().chain(&probe.bounce).chain(facing) {
                 text += &format!(" {c}");
             }
             text += "\n";

@@ -414,7 +414,9 @@ def glows(glowing, fbo):
 def valid(probes, within):
     """The last bake's valid probes whose position is `within`."""
     rows = probes.decode().split("bake ")[-1].strip().split("\n")[1:]
-    return [p for p in ([float(v) for v in r.split()] for r in rows) if p[3] and within(p[:3])]
+    # Up to the bounce's mean, as the bounce per texel is ten times as long.
+    heads = ([float(v) for v in r.split(maxsplit=11)[:11]] for r in rows)
+    return [p for p in heads if p[3] and within(p[:3])]
 
 
 def mean_bounce(probes):

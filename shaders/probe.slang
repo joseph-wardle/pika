@@ -20,8 +20,10 @@ struct Sums
     // The rays that cross a surfel within a quarter cell.
     uint close;
     uint3 unused;
-    // The light arriving from the nearest surfels, red, green and blue, as `sky`.
-    float4 bounce[3];
+    // The light arriving from the nearest surfels summed, for the checks.
+    float4 bounce;
+    // That light over each texel's cosine lobe, red, green and blue in turn.
+    float facing[3 * BOUNCE_SIDE * BOUNCE_SIDE];
 };
 
 // src/grid.rs mirrors it.
@@ -145,10 +147,13 @@ void sky(uint3 thread : SV_DispatchThreadID)
             if (m != NONE)
                 bounce[w] = leaving(push.surfels[m], push.unbounced[m], push.gathered[m], -way[w]);
         }
-        for (uint c = 0; c < 3; c++)
+        push.sums[p].bounce += float4(bounce[0] + bounce[1], 0);
+        for (uint t = 0; t < BOUNCE_SIDE * BOUNCE_SIDE; t++)
         {
-            float4 sum = bounce[0][c] * float4(1, way[0]) + bounce[1][c] * float4(1, way[1]);
-            push.sums[p].bounce[c] += sum;
+            float3 n = from_folded((float2(t % BOUNCE_SIDE, t / BOUNCE_SIDE) + 0.5) / BOUNCE_SIDE);
+            float3 e = bounce[0] * max(dot(n, way[0]), 0) + bounce[1] * max(dot(n, way[1]), 0);
+            for (uint c = 0; c < 3; c++)
+                push.sums[p].facing[3 * t + c] += e[c];
         }
     }
 }
@@ -170,8 +175,13 @@ void store(uint3 thread : SV_DispatchThreadID)
         uint p = push.first + i;
         Probe probe;
         probe.visibility = packed(l1(push.sums[p].sky));
-        for (uint c = 0; c < 3; c++)
-            probe.bounce[c] = packed(l1(push.sums[p].bounce[c]));
+        for (uint t = 0; t < BOUNCE_SIDE * BOUNCE_SIDE; t++)
+        {
+            float *f = &push.sums[p].facing[0];
+            // Each of the 2 × DIRECTIONS samples stands for 4π / (2 × DIRECTIONS) of the sphere.
+            float3 e = float3(f[3 * t], f[3 * t + 1], f[3 * t + 2]) * 2 / DIRECTIONS;
+            probe.bounce[t] = shared_exponent(e);
+        }
         push.probes[p] = probe;
         // Most rays enclosed within a quarter cell.
         push.points[p].w = push.sums[p].close > DIRECTIONS ? 0 : 1;
