@@ -1246,9 +1246,10 @@ Probes = collections.namedtuple("Probes", "origin cell cells points valid l1 bou
 
 def baked(path, frames, relit):
     """The bake that shaded each of `frames` frames in a PIKA_PROBES file, its L1 visibility and
-    bounce rounded to half precision as Pika stores them, or None before any. A static mesh moved
-    at a frame bakes again, so the kth bake shades the kth frame, the last any after. A lamp
-    changed at a frame in `relit` bakes twice, without it and then with it again."""
+    bounce rounded to half precision as Pika stores them, or None before any or with no static
+    mesh. A static mesh moved at a frame bakes again, so the kth bake shades the kth frame, the
+    last any after. A lamp changed at a frame in `relit` bakes twice, without it and then with it
+    again."""
     with open(path) as f:
         bakes = [bake(path, b) for b in f.read().split("bake ")[1:]]
     shading, k = [], -1
@@ -1286,6 +1287,8 @@ def relit(stage, shown, host, lit):
 
 def bake(path, text):
     head, *rows = text.strip().split("\n")
+    if head == "none":
+        return None
     head = head.split()
     table = np.array([r.split() for r in rows], float)
     cells = np.array(head[4:], int)
