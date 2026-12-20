@@ -1,0 +1,67 @@
+#usda 1.0
+(
+    doc = """A white wall of diffuse colour 0.8 over a black floor, a small sphere light 15 cm before
+    it. No surface lights the wall back, so the probes before it, though they see its bright pool,
+    must give it no bounce, which hydra/engine.py checks. The floor made white lights it."""
+    defaultPrim = "world"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "world"
+{
+    def Mesh "wall" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-2, -1.5, 0), (2, -1.5, 0), (2, 1.5, 0), (-2, 1.5, 0)]
+        rel material:binding = </world/white>
+    }
+
+    def Mesh "floor" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 3, 2, 1]
+        point3f[] points = [(-2, -1.5, 0), (2, -1.5, 0), (2, -1.5, 2), (-2, -1.5, 2)]
+        rel material:binding = </world/black>
+    }
+
+    def Material "black"
+    {
+        token outputs:surface.connect = </world/black/surface.outputs:out>
+
+        def Shader "surface"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 1
+            color3f inputs:base_color = (0, 0, 0)
+            float inputs:specular = 0
+            token outputs:out
+        }
+    }
+
+    def Material "white"
+    {
+        token outputs:surface.connect = </world/white/surface.outputs:out>
+
+        def Shader "surface"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 1
+            color3f inputs:base_color = (0.8, 0.8, 0.8)
+            float inputs:specular = 0
+            token outputs:out
+        }
+    }
+
+    def SphereLight "lamp"
+    {
+        float inputs:radius = 0.01
+        float inputs:intensity = 40
+        bool inputs:normalize = 1
+        double3 xformOp:translate = (0, 0, 0.15)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

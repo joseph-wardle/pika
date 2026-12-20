@@ -2,7 +2,7 @@
 
     python3 hydra/engine.py <clay.usda> <painted.usda> <mipped.usda> <penumbra.usda> <trough.usda> \
         <floor.usda> <floors.usda> <box.usda> <lidless.usda> <partitions.usda> <sealed.usda> \
-        <holed.usda> <glowing.usda> <sphere.usda> <rooms.usda>
+        <holed.usda> <glowing.usda> <sphere.usda> <rooms.usda> <wall.usda>
 
 Needs a display and the delegate on PXR_PLUGINPATH_NAME.
 """
@@ -15,11 +15,15 @@ import sys
 import tempfile
 import time
 
+import numpy as np
+
 from PySide6.QtCore import QSize
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat
 from PySide6.QtOpenGL import QOpenGLFramebufferObject
 from PySide6.QtWidgets import QApplication
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdImagingGL, UsdLux, UsdShade
+
+import image
 
 SIZE = 64
 # Seconds a material's build may take before the check gives up.
@@ -55,6 +59,12 @@ UNLINKED = 0.01
 # Of the lamp's bounce in its own room, the share the room behind a wall may gather. It gathers
 # 0.003, and 0.16 through a doorway or with the lamp's shadows off.
 WALLED = 0.01
+# Of the wall's mean bounce over a white floor, which lights all of it, the least any of it may
+# gather. Light from the bright pool behind a probe once blacked out the wall before it.
+LEAST = 0.05
+# Of the wall's own pool's light, the most bounce it may gather over a black floor. A probe's texels
+# near the wall's normal reach a few degrees behind the wall, where the pool lies.
+SELF_LIT = 3e-3
 # The sphere's lamp's intensity once changed, and how near its relit bounce must come to a fresh
 # session's at it.
 DIMMED = 20
@@ -482,6 +492,46 @@ def lamp_bounces(sphere, fbo):
           "linked away")
 
 
+def whitened(stage):
+    """The wall's floor white, as the wall is."""
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        surface = UsdShade.Shader.Get(stage, "/world/black/surface")
+        surface.GetInput("base_color").Set(Gf.Vec3f(0.8))
+
+
+def wall_bounce(wall, fbo, edit=None):
+    """The probes' bounce on the wall's face, in red, as frame.slang reads it."""
+    probes = image.bake(wall, baked(wall, fbo, edit).decode().split("bake ")[-1])
+    x, y = np.meshgrid(np.linspace(-1.8, 1.8, 19), np.linspace(-1.3, 1.3, 14))
+    p = np.stack([x.ravel(), y.ravel(), np.zeros(x.size)], 1)
+    n = np.tile((0.0, 0.0, 1.0), (len(p), 1))
+    return image.bounced(image.probed(probes, p, n, n, None)[1], n)[:, 0]
+
+
+def floor_lights(wall, fbo):
+    """The wall over a white floor, which lights all of it, gathers bounce everywhere. Over a black
+    floor nothing lights it, though the probes before it see its bright pool, so it gathers next to
+    none."""
+    stage = Usd.Stage.Open(wall)
+    lamp = UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp"))
+    distance = UsdGeom.Xformable(lamp).ComputeLocalToWorldTransform(1).ExtractTranslation()[2]
+    # As lamp_bounces's lux, and the wall's diffuse colour.
+    pool = ALBEDO * lamp.GetIntensityAttr().Get() / 4 / distance ** 2 / math.pi
+    lit, alone = wall_bounce(wall, fbo, whitened), wall_bounce(wall, fbo)
+    least = LEAST * lit.mean()
+    if lit.min() < least:
+        sys.exit(f"engine: the wall over a white floor gathers as little as {lit.min():.3f}, "
+                 f"under {least:.3f}")
+    if alone.max() > SELF_LIT * pool:
+        sys.exit(f"engine: the wall lights itself, gathering up to {alone.max():.3f} of its pool's "
+                 f"{pool:.1f}")
+    if alone.min() >= least:
+        sys.exit(f"engine: the control failed: over a black floor the wall gathers at least "
+                 f"{alone.min():.3f}")
+    print(f"engine: the wall gathers at least {lit.min():.3f} over a white floor, {least:.3f} "
+          f"needed, and up to {alone.max():.3f} of its pool's {pool:.1f} over a black one")
+
+
 def doorway(stage):
     with Usd.EditContext(stage, stage.GetSessionLayer()):
         stage.GetPrimAtPath("/world/door").SetActive(False)
@@ -663,7 +713,7 @@ def slices(partitions, fbo):
 
 
 def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, partitions, sealed, holed,
-         glowing, sphere, rooms):
+         glowing, sphere, rooms, wall):
     keep = gl_context()  # noqa: F841
     fbo = keep[3]
     engine, stage, params = scene(clay)
@@ -757,12 +807,13 @@ def main(clay, painted, mipped, penumbra, trough, floor, floors, box, lidless, p
     glows(glowing, fbo)
     lamp_bounces(sphere, fbo)
     walls_hold(rooms, fbo)
+    floor_lights(wall, fbo)
     relights(sphere, fbo)
     repeats(partitions, fbo)
     slices(partitions, fbo)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 16:
+    if len(sys.argv) != 17:
         sys.exit(__doc__)
     main(*sys.argv[1:])
