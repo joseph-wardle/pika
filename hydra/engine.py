@@ -78,9 +78,9 @@ MOVING_MS = 4
 OVER = 1.5
 # Calls a converged still is rendered again, which must draw nothing.
 STILL = 8
-# Between the trough's roughness converged (0.2) and with occlusion's pattern frozen (0.7), in
-# 8-bit levels.
-ROUGHNESS = 0.45
+# Between the trough's crease's roughness converged (0.1) and its first sample (0.35), in 8-bit
+# levels.
+ROUGHNESS = 0.2
 # The trough's occlusion distance, in scene units.
 REACH = 1.5
 
@@ -247,6 +247,11 @@ def roughness(image, final):
 def settles(path, fbo):
     """Occlusion's noise averages out as a still accumulates."""
     engine, stage, params = scene(path)
+    # On the crease, so a pixel is finer than a probe cell: where the probes resolve the trough,
+    # their sky visibility is the lesser and hides occlusion's noise.
+    frustum = framing(stage)
+    frustum.window = Gf.Range2d(frustum.window.GetMin() / 4, frustum.window.GetMax() / 4)
+    engine.SetCameraState(frustum.ComputeViewMatrix(), frustum.ComputeProjectionMatrix())
     # A reach the trough's walls fill, past the probe cell the default would take.
     engine.SetRendererSetting("pika:occlusionDistance", REACH)
     images = {s: image for image, s in accumulate(engine, stage, params, fbo)}
@@ -595,6 +600,10 @@ def relights(sphere, fbo):
         def landed():
             with open(f.name, "rb") as probes:
                 return [mean_bounce(valid(b, centred)) for b in bakes(probes.read())]
+
+        def count():
+            with open(f.name, "rb") as probes:
+                return probes.read().count(b"bake ")
         converge(engine, stage, params, fbo)
         lit = landed()[0]
         if abs(lit / expected - 1) <= RELIT:
@@ -606,15 +615,15 @@ def relights(sphere, fbo):
             sys.exit(f"engine: the lamp changed once baked {once}, not {lit:.4f}, then none and "
                      f"{expected:.4f}")
         intensity = UsdLux.SphereLight(stage.GetPrimAtPath("/world/lamp")).GetIntensityAttr()
-        deadline = time.monotonic() + PATIENCE
         changes = 0
-        while len(landed()) < 4:
+        # A bake records a step a frame at least, and the lamps' lighting takes a frame each.
+        while count() < 4:
             changes += 1
             intensity.Set(DIMMED + changes % 2 + 1)
             frame(engine, stage, params, fbo)
-            if time.monotonic() > deadline:
+            if changes > 2 * STEPS:
                 sys.exit(f"engine: the bake without a lamp changed each frame did not land in "
-                         f"{PATIENCE} s")
+                         f"{2 * STEPS} frames")
         for _ in range(STILL):
             changes += 1
             intensity.Set(DIMMED + changes % 2 + 1)
