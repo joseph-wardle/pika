@@ -6,7 +6,7 @@
 #include "square.slang"
 
 // src/grid.rs DIRECTIONS, each sampled both ways.
-static const uint DIRECTIONS = 64;
+static const uint DIRECTIONS = 256;
 // src/grid.rs MOVE_STEPS, the steps a cell that pushes are counted in.
 static const float MOVE_STEPS = 65536;
 

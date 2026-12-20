@@ -70,7 +70,7 @@ SELF_LIT = 3e-3
 DIMMED = 20
 RELIT = 1e-3
 # src/grid.rs STEPS, a bake's steps.
-STEPS = 128
+STEPS = 512
 # src/grid.rs PAUSED and MOVING, a bake's GPU budget a frame, in ms.
 PAUSED_MS = 30
 MOVING_MS = 4

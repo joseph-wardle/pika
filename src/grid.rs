@@ -17,10 +17,10 @@ use crate::surfel::{self, Lamps, Listed, Lit, Square, Surfels};
 /// At 152 bytes each, 10 MB.
 const PROBES: u64 = 1 << 16;
 /// Directions a bake lists the surfels along, each sampled both ways, a hypothesis to measure.
-const DIRECTIONS: u32 = 64;
+const DIRECTIONS: u32 = 256;
 /// A bake's steps: the offset pass along each direction, then the sky pass along each.
 const STEPS: u32 = 2 * DIRECTIONS;
-/// A bake's GPU time a frame while anything changes. ALab's takes 65 ms in all.
+/// A bake's GPU time a frame while anything changes.
 pub const MOVING: Duration = Duration::from_millis(4);
 /// While the view and scene hold still.
 pub const PAUSED: Duration = Duration::from_millis(30);
