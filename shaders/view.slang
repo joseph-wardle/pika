@@ -232,13 +232,19 @@ uint reflection_halving(uint halving)
     return first;
 }
 
-float3 reflection_texel(float *square, int side, int2 t)
+// A texel of a folded square, one past an edge taken from across the fold.
+uint folded_texel(int side, int2 t)
 {
     if (t.x < 0 || t.x >= side)
         t = int2(clamp(t.x, 0, side - 1), side - 1 - t.y);
     if (t.y < 0 || t.y >= side)
         t = int2(side - 1 - t.x, clamp(t.y, 0, side - 1));
-    float *texel = square + 3 * (t.y * side + t.x);
+    return t.y * side + t.x;
+}
+
+float3 reflection_texel(float *square, int side, int2 t)
+{
+    float *texel = square + 3 * folded_texel(side, t);
     return float3(texel[0], texel[1], texel[2]);
 }
 
@@ -292,13 +298,51 @@ uint2 packed(float4 v)
     return uint2(packHalf2x16(v.xy), packHalf2x16(v.zw));
 }
 
-// L1 at half precision, as V(w) = c0 + dot(c1, w).
+// Shared exponent, as Vulkan's E5B9G9R9.
+uint shared_exponent(float3 c)
+{
+    c = clamp(c, 0, 65408);
+    int e = max(-16, int(floor(log2(max(max(c.r, c.g), max(c.b, 1e-30)))))) + 16;
+    uint3 q = uint3(floor(c / exp2(float(e - 24)) + 0.5));
+    // Rounding up can carry into the exponent.
+    if (any(q == 512))
+    {
+        e++;
+        q = uint3(floor(c / exp2(float(e - 24)) + 0.5));
+    }
+    return q.r | q.g << 9 | q.b << 18 | uint(e) << 27;
+}
+
+float3 from_shared_exponent(uint v)
+{
+    return float3(v & 511, v >> 9 & 511, v >> 18 & 511) * exp2(float(int(v >> 27) - 24));
+}
+
+// A probe's bounce, folded over the directions.
+static const uint BOUNCE_SIDE = 6;
+
 struct Probe
 {
+    // L1 at half precision, as V(w) = c0 + dot(c1, w).
     uint2 visibility;
-    // The light bounced from the surfels, red, green and blue.
-    uint2 bounce[3];
+    // Irradiance over π facing each texel's direction, as only light from in front lights a face.
+    uint bounce[BOUNCE_SIDE * BOUNCE_SIDE];
 };
+
+float3 bounce_texel(Probe *p, int2 t)
+{
+    return from_shared_exponent(p->bounce[folded_texel(BOUNCE_SIDE, t)]);
+}
+
+float3 bounce_facing(Probe *p, float3 N)
+{
+    float2 at = folded(N) * BOUNCE_SIDE - 0.5;
+    int2 t = int2(floor(at));
+    float2 f = at - floor(at);
+    float3 a = lerp(bounce_texel(p, t), bounce_texel(p, t + int2(1, 0)), f.x);
+    float3 b = lerp(bounce_texel(p, t + int2(0, 1)), bounce_texel(p, t + int2(1, 1)), f.x);
+    return lerp(a, b, f.y);
+}
 
 // The baked probes, src/grid.rs's. No cells until a bake.
 struct Probes

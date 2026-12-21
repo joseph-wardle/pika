@@ -346,11 +346,11 @@ float unoccluded(float3 N)
     return whole > 0 ? 1 - occluded / whole : 1;
 }
 
-// L1 at the surface, as `Probe` holds it.
+// L1 visibility and the bounce's irradiance over π at the surface.
 struct Probed
 {
     float4 visibility;
-    float4 bounce[3];
+    float3 bounce;
 };
 
 // The probes' L1 at the surface, from the 8 around it, each by its trilinear weight and DDGI's
@@ -358,7 +358,7 @@ struct Probed
 // near.
 Probed probed(float3 N)
 {
-    Probed unseen = { float4(1, 0, 0, 0), { float4(0), float4(0), float4(0) } };
+    Probed unseen = { float4(1, 0, 0, 0), float3(0) };
     Probes g = view->probes;
     if (g.cells.x == 0)
         return unseen;
@@ -369,7 +369,7 @@ Probed probed(float3 N)
     // Clamped, so a surface past the grid takes its edge.
     int3 low = clamp(int3(floor(c)), 0, int3(g.cells) - 2);
     float3 f = saturate(c - low);
-    Probed sum = { float4(0), { float4(0), float4(0), float4(0) } };
+    Probed sum = { float4(0), float3(0) };
     float total = 0;
     for (uint i = 0; i < 8; i++)
     {
@@ -381,29 +381,21 @@ Probed probed(float3 N)
         float3 to = point.xyz - x;
         float facing = length(to) > 0 ? (dot(normalize(to), N) + 1) / 2 : 1;
         float w = t.x * t.y * t.z * point.w * (facing * facing);
-        Probe probe = g.probes[p];
-        sum.visibility += w * unpacked(probe.visibility);
-        for (uint c = 0; c < 3; c++)
-            sum.bounce[c] += w * unpacked(probe.bounce[c]);
+        sum.visibility += w * unpacked(g.probes[p].visibility);
+        sum.bounce += w * bounce_facing(g.probes + p, N);
         total += w;
     }
     if (total == 0)
         return unseen;
     sum.visibility /= total;
-    for (uint c = 0; c < 3; c++)
-        sum.bounce[c] /= total;
+    sum.bounce /= total;
     return sum;
 }
 
 // Over the cosine lobe about N, for L1 2/3 of the linear term.
-float lobe(float4 l1, float3 N)
-{
-    return l1.x + 2.0 / 3 * dot(l1.yzw, N);
-}
-
 float lobe_visibility(float4 v, float3 N)
 {
-    return saturate(lobe(v, N));
+    return saturate(v.x + 2.0 / 3 * dot(v.yzw, N));
 }
 
 // Irradiance over π, as the dome's. Occlusion keeps the near contacts the probes are too coarse
@@ -412,8 +404,7 @@ float3 mx_environment_irradiance(float3 N)
 {
     Probed p = probed(N);
     float open = unoccluded(N);
-    float3 bounce = max(float3(lobe(p.bounce[0], N), lobe(p.bounce[1], N), lobe(p.bounce[2], N)), 0);
-    return dome_irradiance(N) * min(open, lobe_visibility(p.visibility, N)) + bounce * open;
+    return dome_irradiance(N) * min(open, lobe_visibility(p.visibility, N)) + p.bounce * open;
 }
 
 // The open share of a reflection along L: a cosine lobe w either side in each slice, w fitted to

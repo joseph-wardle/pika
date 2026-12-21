@@ -390,6 +390,11 @@ impl Renderer {
             self.grid = grid::place(&grid::points(&self.store, &statics));
             (self.surfels).restart(self.grid, statics.into_keys().collect());
             self.probes.restart(self.grid);
+            // No static mesh is left, so no probes shade the frames from here.
+            if let (None, Some((path, file))) = (self.grid, &mut self.probe_dump) {
+                file.write_all(b"bake none\n")
+                    .map_err(|e| format!("cannot write PIKA_PROBES file {path}: {e}"))?;
+            }
         }
         laps.lap("grid");
         self.shadows.reserve(&self.device, inputs.shadow_pool)?;
