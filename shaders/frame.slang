@@ -346,7 +346,7 @@ float unoccluded(float3 N)
     return whole > 0 ? 1 - occluded / whole : 1;
 }
 
-// L1 visibility and the bounce's irradiance over π at the surface.
+// L1 visibility and the bounce's irradiance over π at the surface, facing one direction.
 struct Probed
 {
     float4 visibility;
@@ -356,7 +356,7 @@ struct Probed
 // The probes' L1 at the surface, from the 8 around it, each by its trilinear weight and DDGI's
 // wrap toward N, skipping invalid ones. All sky and no bounce before a bake or with none valid
 // near.
-Probed probed(float3 N)
+Probed probed(float3 N, float3 facing)
 {
     Probed unseen = { float4(1, 0, 0, 0), float3(0) };
     Probes g = view->probes;
@@ -379,10 +379,10 @@ Probed probed(float3 N)
         float4 point = g.points[p];
         float3 t = select(o == 1, f, 1 - f);
         float3 to = point.xyz - x;
-        float facing = length(to) > 0 ? (dot(normalize(to), N) + 1) / 2 : 1;
-        float w = t.x * t.y * t.z * point.w * (facing * facing);
+        float wrap = length(to) > 0 ? (dot(normalize(to), N) + 1) / 2 : 1;
+        float w = t.x * t.y * t.z * point.w * (wrap * wrap);
         sum.visibility += w * unpacked(g.probes[p].visibility);
-        sum.bounce += w * bounce_facing(g.probes + p, N);
+        sum.bounce += w * bounce_facing(g.probes + p, facing);
         total += w;
     }
     if (total == 0)
@@ -402,7 +402,7 @@ float lobe_visibility(float4 v, float3 N)
 // for, from the bounce as from the sky. No multi-bounce fit, which the bounce would count twice.
 float3 mx_environment_irradiance(float3 N)
 {
-    Probed p = probed(N);
+    Probed p = probed(N, N);
     float open = unoccluded(N);
     return dome_irradiance(N) * min(open, lobe_visibility(p.visibility, N)) + p.bounce * open;
 }
@@ -410,8 +410,7 @@ float3 mx_environment_irradiance(float3 N)
 // The open share of a reflection along L: a cosine lobe w either side in each slice, w fitted to
 // a GGX ray cast, counted only within the sectors, as a slice across a floor's reflection holds
 // it past the floor's horizon. It skips the sector beside each horizon: along a faceted ball's
-// edges the depth normal is a few degrees off. Faded as dome_radiance fades, then capped by the
-// probes' mean visibility, as EEVEE scales its world reflection by the local mean light.
+// edges the depth normal is a few degrees off. Faded as dome_radiance fades.
 float reflection_unoccluded(float3 N, float3 L, float alpha)
 {
     float w = min(4 * atan(alpha), 3.1415927 / 2);
@@ -431,13 +430,22 @@ float reflection_unoccluded(float3 N, float3 L, float alpha)
         occluded += l * hidden(s, s.occluded & ~(1u | 1u << (SECTORS - 1)), n, x, y);
     }
     float open = whole > 0 ? 1 - occluded / whole : 1;
-    float4 v = probed(N).visibility;
-    float seen = lerp(saturate(v.x), lobe_visibility(v, N), matte(alpha));
-    return min(lerp(open, unoccluded(N), matte(alpha)), seen);
+    return lerp(open, unoccluded(N), matte(alpha));
+}
+
+// The sky capped by the probes' mean visibility, as EEVEE scales its world reflection by the local
+// mean light, and the bounce as blurred as the probes hold it, however sharp the surface.
+float3 reflected(float3 N, float3 L, float alpha)
+{
+    float fade = matte(alpha);
+    Probed p = probed(N, normalize(lerp(L, N, fade)));
+    float seen = lerp(saturate(p.visibility.x), lobe_visibility(p.visibility, N), fade);
+    float open = reflection_unoccluded(N, L, alpha);
+    return dome_radiance(N, L, alpha) * min(open, seen) + p.bounce * open;
 }
 
 // A refracted ray passes into the room behind, which only the probes' mean visibility knows of.
-float refraction_unoccluded(float3 N)
+float3 refracted(float3 N, float3 L, float alpha)
 {
-    return saturate(probed(N).visibility.x);
+    return dome_radiance(N, L, alpha) * saturate(probed(N, N).visibility.x);
 }
