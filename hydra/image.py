@@ -101,6 +101,7 @@ CONTROLS = ["focal length +0.5 %", "half a pixel right", "aperture cropped", "un
             "the sun lifted from the sky behind", "occlusion of twice the reach",
             "directions below the face occluded", "the depth layer as a height field",
             "reflections occluded as diffuse light", "the probes unseen", "bounce unseen",
+            "reflected bounce read about the normal",
             "frame 1's reference"]
 CAGE_DRAWN = ("cage drawn on subdivided meshes", "authored normals on subdivided meshes")
 ACESCG_TO_REC709 = np.array([[1.705051, -0.621792, -0.083259],
@@ -1870,6 +1871,8 @@ def trace(stage, time, width, height, scale, host, lowered, lit, probes, control
     ambient, clear, gloss = np.zeros((len(p), 3)), np.ones((len(p), 1)), np.ones((len(p), 1))
     # The probes' bounce at each point, open, then as occluded.
     whole, bounce = np.zeros((len(p), 3)), np.zeros((len(p), 3))
+    # A metal's reflection as occluded.
+    shone = reflected
     rayed = clear, gloss
     stepped = np.zeros(len(p), bool)
     if sky or (probes is not None and probes.bounce.any()):
@@ -1902,12 +1905,20 @@ def trace(stage, time, width, height, scale, host, lowered, lit, probes, control
         matte = np.clip((metal - REFLECTION_ROUGHEST) / (REFLECTION_MATTE - REFLECTION_ROUGHEST), 0, 1)
         mean = np.clip(v[:, 0], 0, 1)
         seen = np.where(shiny, mean + (lobe - mean) * matte, 1)
-        gloss = np.minimum(gloss, seen[:, None])
+        along = facing
+        if shiny.any() and control != "reflected bounce read about the normal":
+            mirror_way = 2 * dot(facing, toward)[:, None] * facing - toward
+            along = np.where(shiny[:, None],
+                             normalize(mirror_way + (facing - mirror_way) * matte[:, None]), facing)
+        mirrored_bounce = bounced(l1, along) * shiny[:, None]
+        shone = reflected * np.minimum(gloss, seen[:, None]) + mirrored_bounce * gloss
+        reflected = reflected + mirrored_bounce
         ambient = skylight(sky, facing) if sky else np.zeros((len(p), 3))
 
         def probe_lit(q):
             v, l1 = probed(probes, q, facing, plane, control)
-            return albedo * (ambient * lobe_visibility(v, facing)[:, None] + bounced(l1, facing))
+            return (albedo * (ambient * lobe_visibility(v, facing)[:, None] + bounced(l1, facing))
+                    + bounced(l1, along) * shiny[:, None])
 
         # Where the probes' blend bends sharply, as under thin surfaces, Pika's filtered pixel parts
         # from its centre by the bend times half the filter's variance, a pixel either side.
@@ -1934,7 +1945,7 @@ def trace(stage, time, width, height, scale, host, lowered, lit, probes, control
     if (dot(facing, toward) < np.cos(np.radians(limit))).any():
         raise ValueError("a surface is seen from further round than the angle its closed form holds within")
     emission = np.array([l.emission for l in looks])[i]
-    emitted = emission + sampled("image")[0] + reflected * gloss
+    emitted = emission + sampled("image")[0] + shone
     color = np.c_[albedo * shine + emitted, np.ones(len(p))]
     clip = np.c_[p, np.ones(len(p))] @ np.array(to_clip)
     depth = (clip[:, 2] / clip[:, 3] + 1) / 2
@@ -1951,7 +1962,7 @@ def trace(stage, time, width, height, scale, host, lowered, lit, probes, control
     bounds[hit] = np.stack([albedo * low + emitted, albedo * high + emitted], 1)
     image["soft"][hit] = (high > low).any(axis=1)
     # The bounce as occluded as the sky, by the rays' share.
-    dark = albedo * (shine - ambient * clear - bounce) + emitted - reflected * gloss
+    dark = albedo * (shine - ambient * clear - bounce) + emitted - shone
     image["occlusion"][hit] = np.stack([dark, dark + albedo * (ambient + whole) + reflected], 1)
     image["shiny"][hit] = shiny
     image["stepped"][hit] = stepped
