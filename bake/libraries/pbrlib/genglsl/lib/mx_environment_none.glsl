@@ -1,7 +1,8 @@
 // Modified from MaterialX 1.39.5's libraries/pbrlib/genglsl/lib/mx_environment_none.glsl
 // (Academy Software Foundation, Apache License 2.0: bake/libraries/NOTICE).
 //
-// mx_environment_irradiance is frame.slang's, and mx_environment_radiance reads its dome_radiance.
+// mx_environment_irradiance is frame.slang's, and mx_environment_radiance reads its reflected and
+// refracted.
 // The include is named from the search path, as its neighbours aren't beside this file.
 #include "libraries/pbrlib/genglsl/lib/mx_microfacet_specular.glsl"
 
@@ -19,7 +20,6 @@ vec3 mx_environment_radiance(vec3 N, vec3 V, vec3 X, vec2 alpha, int distributio
     vec3 FG = mx_ggx_dir_albedo(NdotV, avgAlpha, fd);
     FG = fd.refraction ? vec3(1.0) - FG : FG;
 
-    vec3 radiance = dome_radiance(N, L, avgAlpha);
-    float open = fd.refraction ? refraction_unoccluded(N) : reflection_unoccluded(N, L, avgAlpha);
-    return radiance * open * FG;
+    vec3 radiance = fd.refraction ? refracted(N, L, avgAlpha) : reflected(N, L, avgAlpha);
+    return radiance * FG;
 }

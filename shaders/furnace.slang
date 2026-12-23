@@ -71,17 +71,12 @@ float3 mx_environment_irradiance(float3 N)
     return sky;
 }
 
-float3 dome_radiance(float3 N, float3 L, float alpha)
+float3 reflected(float3 N, float3 L, float alpha)
 {
     return 0;
 }
 
-float reflection_unoccluded(float3 N, float3 L, float alpha)
-{
-    return 0;
-}
-
-float refraction_unoccluded(float3 N)
+float3 refracted(float3 N, float3 L, float alpha)
 {
     return 0;
 }
